@@ -1,347 +1,1333 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import * as THREE from 'three';
 import {
-  Wind,
-  Play,
-  Cpu,
-  Layers,
-  Terminal,
-  FileCode,
-  Sparkles,
-  Activity,
-  Gauge,
-  Compass,
-  Upload,
-  Check,
-  Copy,
-  RefreshCw,
-  Send,
-  Sliders,
-  Box,
-  FileText,
-  Download,
-  X
+  Wind, Play, Cpu, Layers, Terminal, FileCode, Sparkles, Activity, Gauge, Compass, Upload,
+  Check, Copy, RefreshCw, Send, Sliders, Box, FileText, Download, X, AlertCircle, Loader
 } from 'lucide-react';
 import {
-  LineChart,
-  Line,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
-  ReferenceLine
+  LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine, Legend
 } from 'recharts';
 
+// AeroFlow MCP Studio — upload-driven external aerodynamics viewer.
+// Physics: geometry-derived vortex-lattice lift + empirical drag build-up (fast estimate),
+// streamlines traced through a Biot–Savart vortex field with signed-distance wall tangency.
+// For real CFD, run the generated PyFluent / FastMCP script.
+
 // ============================================================================
-// 1. AEROSPACE GAS DYNAMICS, ISA ATMOSPHERE & Y+ BOUNDARY LAYER ENGINE
+// 1. CORE ENGINE — FILE PARSERS, AUTO-ORIENTATION, VOXEL SDF, VORTEX LATTICE
+//    (pure JavaScript — no three.js dependency in this section)
 // ============================================================================
-const PRESET_GEOMETRIES = {
-  commercial_wing: {
-    id: 'commercial_wing',
-    name: 'Commercial Transport Airliner',
-    subtitle: 'Swept Transonic Airliner · Twin Underwing Nacelles · Winglets',
-    chord: 4.1,
-    span: 35.8,
-    refArea: 128.0,
-    aspectRatio: 10.0,
-    clAlpha: 5.5,
-    cd0: 0.0155,
-    oswaldE: 0.85,
-    critMach: 0.79,
-    stallAoa: 15.5
-  },
-  delta_jet: {
-    id: 'delta_jet',
-    name: 'Supersonic Delta Jet',
-    subtitle: 'Low-AR Cropped Delta · Twin Cant Tails · Sharp Leading Edge',
-    chord: 4.2,
-    span: 10.4,
-    refArea: 38.5,
-    aspectRatio: 2.81,
-    clAlpha: 3.45,
-    cd0: 0.0145,
-    oswaldE: 0.76,
-    critMach: 0.88,
-    stallAoa: 24.0
-  },
-  bwb_uav: {
-    id: 'bwb_uav',
-    name: 'Blended Wing Body UAV',
-    subtitle: 'High L/D Flying Wing · Smooth Centerbody Chines',
-    chord: 2.8,
-    span: 14.8,
-    refArea: 32.0,
-    aspectRatio: 6.85,
-    clAlpha: 4.85,
-    cd0: 0.0105,
-    oswaldE: 0.88,
-    critMach: 0.78,
-    stallAoa: 15.5
-  },
-  male_drone: {
-    id: 'male_drone',
-    name: 'Reconnaissance MALE Drone',
-    subtitle: 'High-Aspect-Ratio Laminar Wing · V-Tail · Pusher Prop Hub',
-    chord: 1.2,
-    span: 20.0,
-    refArea: 24.0,
-    aspectRatio: 16.67,
-    clAlpha: 5.75,
-    cd0: 0.0125,
-    oswaldE: 0.91,
-    critMach: 0.68,
-    stallAoa: 13.5
+const DISPLAY_SIZE = 4.0; // longest model dimension in scene units
+const UNIT_SCALE = { m: 1, cm: 0.01, mm: 0.001, in: 0.0254, ft: 0.3048 };
+const UNIT_LABELS = { m: 'Meters', cm: 'Centimeters', mm: 'Millimeters', in: 'Inches', ft: 'Feet' };
+
+function guessUnits(maxDimRaw) {
+  if (maxDimRaw > 300) return 'mm';
+  if (maxDimRaw > 90) return 'cm';
+  return 'm';
+}
+
+// ---------------------------------------------------------------------------
+// 1A. PARSERS — every parser returns a flat, non-indexed triangle soup
+// ---------------------------------------------------------------------------
+function parseSTL(buffer) {
+  const dv = new DataView(buffer);
+  if (buffer.byteLength >= 84) {
+    const n = dv.getUint32(80, true);
+    const expected = 84 + n * 50;
+    if (n > 0 && expected <= buffer.byteLength && buffer.byteLength - expected < 4096) {
+      const pos = new Float32Array(n * 9);
+      let o = 84 + 12;
+      let k = 0;
+      for (let i = 0; i < n; i++) {
+        for (let j = 0; j < 9; j++) pos[k++] = dv.getFloat32(o + j * 4, true);
+        o += 50;
+      }
+      return { positions: pos, format: 'Binary STL' };
+    }
   }
-};
+  const text = new TextDecoder('utf-8').decode(buffer);
+  const re = /vertex\s+([^\s]+)\s+([^\s]+)\s+([^\s]+)/g;
+  const arr = [];
+  let m;
+  while ((m = re.exec(text)) !== null) arr.push(+m[1], +m[2], +m[3]);
+  const usable = Math.floor(arr.length / 9) * 9;
+  if (usable < 9) throw new Error('No triangles found in this STL file.');
+  return { positions: Float32Array.from(arr.length === usable ? arr : arr.slice(0, usable)), format: 'ASCII STL' };
+}
 
-const FLIGHT_REGIME_PRESETS = [
-  {
-    id: 'transonic_cruise',
-    label: 'Airliner Cruise',
-    badge: 'M 0.82 · 35k ft',
-    mach: 0.82,
-    aoa: 3.5,
-    sideslip: 0.0,
-    altitude: 10668,
-    yPlus: 1.0,
-    turbulence: 'k-omega-sst',
-    meshDensity: 'fine'
-  },
-  {
-    id: 'high_aoa_takeoff',
-    label: 'High-Alpha Climb',
-    badge: 'M 0.28 · AoA 11.5°',
-    mach: 0.28,
-    aoa: 11.5,
-    sideslip: 2.0,
-    altitude: 1200,
-    yPlus: 1.0,
-    turbulence: 'k-omega-sst',
-    meshDensity: 'fine'
-  },
-  {
-    id: 'uav_loiter',
-    label: 'Low-Speed UAV',
-    badge: 'M 0.18 · 1,500m',
-    mach: 0.18,
-    aoa: 4.0,
-    sideslip: 0.0,
-    altitude: 1500,
-    yPlus: 1.0,
-    turbulence: 'k-omega-sst',
-    meshDensity: 'medium'
-  },
-  {
-    id: 'supersonic_dash',
-    label: 'Supersonic Dash',
-    badge: 'M 1.65 · 45k ft',
-    mach: 1.65,
-    aoa: 3.0,
-    sideslip: 0.0,
-    altitude: 13716,
-    yPlus: 1.0,
-    turbulence: 'spalart-allmaras',
-    meshDensity: 'ultra'
+function parseOBJ(text) {
+  const verts = [];
+  const out = [];
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const c0 = line.charCodeAt(0);
+    if (c0 !== 118 && c0 !== 102) continue; // 'v' or 'f'
+    if (line.startsWith('v ')) {
+      const p = line.trim().split(/\s+/);
+      verts.push(+p[1], +p[2], +p[3]);
+    } else if (line.startsWith('f ')) {
+      const p = line.trim().split(/\s+/);
+      const idx = [];
+      const nv = verts.length / 3;
+      for (let k = 1; k < p.length; k++) {
+        const v = parseInt(p[k], 10);
+        if (Number.isFinite(v)) idx.push(v < 0 ? nv + v : v - 1);
+      }
+      for (let k = 1; k < idx.length - 1; k++) {
+        const a = idx[0] * 3, b = idx[k] * 3, c = idx[k + 1] * 3;
+        if (c + 2 < verts.length + 3 && a >= 0 && b >= 0 && c >= 0) {
+          out.push(verts[a], verts[a + 1], verts[a + 2], verts[b], verts[b + 1], verts[b + 2], verts[c], verts[c + 1], verts[c + 2]);
+        }
+      }
+    }
   }
-];
+  if (out.length < 9) throw new Error('No faces found in this OBJ file.');
+  return { positions: Float32Array.from(out), format: 'Wavefront OBJ' };
+}
 
-function computeAerodynamicsAndMesh({
-  mach,
-  aoa,
-  sideslip,
-  altitude,
-  chord,
-  refArea,
-  targetYPlus,
-  prismLayers,
-  meshDensity,
-  geometryKey,
-  customGeomSpec
-}) {
-  const geom =
-    geometryKey === 'custom_cad' && customGeomSpec
-      ? customGeomSpec
-      : PRESET_GEOMETRIES[geometryKey] || PRESET_GEOMETRIES.commercial_wing;
-
-  // 1. International Standard Atmosphere (ISA) Model (Troposphere + Lower Stratosphere)
-  const T0 = 288.15;
-  const P0 = 101325.0;
-  const L = 0.0065;
-  const R = 287.058;
-  const gamma = 1.4;
-  const g0 = 9.80665;
-
-  let temperature;
-  let pressure;
-  if (altitude <= 11000) {
-    temperature = T0 - L * altitude;
-    pressure = P0 * Math.pow(temperature / T0, g0 / (L * R));
+function parsePLY(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let headerEnd = -1;
+  const scanLen = Math.min(bytes.length, 65536);
+  const headText = new TextDecoder('ascii').decode(bytes.subarray(0, scanLen));
+  const endIdx = headText.indexOf('end_header');
+  if (endIdx < 0) throw new Error('Invalid PLY header.');
+  headerEnd = endIdx + 'end_header'.length;
+  while (headerEnd < bytes.length && (bytes[headerEnd] === 13 || bytes[headerEnd] === 10)) {
+    headerEnd++;
+    if (bytes[headerEnd - 1] === 10) break;
+  }
+  const header = headText.slice(0, endIdx).split(/\r?\n/);
+  let format = 'ascii';
+  const elements = [];
+  for (const raw of header) {
+    const t = raw.trim().split(/\s+/);
+    if (t[0] === 'format') format = t[1];
+    else if (t[0] === 'element') elements.push({ name: t[1], count: parseInt(t[2], 10), props: [] });
+    else if (t[0] === 'property' && elements.length) {
+      const el = elements[elements.length - 1];
+      if (t[1] === 'list') el.props.push({ list: true, countType: t[2], type: t[3], name: t[4] });
+      else el.props.push({ list: false, type: t[1], name: t[2] });
+    }
+  }
+  const verts = [];
+  const tris = [];
+  if (format === 'ascii') {
+    const body = new TextDecoder('utf-8').decode(bytes.subarray(headerEnd)).split(/\s+/).filter(Boolean);
+    let p = 0;
+    for (const el of elements) {
+      for (let i = 0; i < el.count; i++) {
+        const rec = {};
+        for (const pr of el.props) {
+          if (pr.list) {
+            const n = +body[p++];
+            const arr = [];
+            for (let k = 0; k < n; k++) arr.push(+body[p++]);
+            rec[pr.name] = arr;
+          } else rec[pr.name] = +body[p++];
+        }
+        if (el.name === 'vertex') verts.push(rec.x, rec.y, rec.z);
+        else if (el.name === 'face') {
+          const f = rec.vertex_indices || rec.vertex_index || [];
+          for (let k = 1; k < f.length - 1; k++) tris.push(f[0], f[k], f[k + 1]);
+        }
+      }
+    }
   } else {
-    temperature = 216.65;
+    const little = format === 'binary_little_endian';
+    const dv = new DataView(buffer);
+    let o = headerEnd;
+    const size = { char: 1, int8: 1, uchar: 1, uint8: 1, short: 2, int16: 2, ushort: 2, uint16: 2, int: 4, int32: 4, uint: 4, uint32: 4, float: 4, float32: 4, double: 8, float64: 8 };
+    const read = (type) => {
+      let v;
+      switch (type) {
+        case 'char': case 'int8': v = dv.getInt8(o); break;
+        case 'uchar': case 'uint8': v = dv.getUint8(o); break;
+        case 'short': case 'int16': v = dv.getInt16(o, little); break;
+        case 'ushort': case 'uint16': v = dv.getUint16(o, little); break;
+        case 'int': case 'int32': v = dv.getInt32(o, little); break;
+        case 'uint': case 'uint32': v = dv.getUint32(o, little); break;
+        case 'double': case 'float64': v = dv.getFloat64(o, little); break;
+        default: v = dv.getFloat32(o, little);
+      }
+      o += size[type] || 4;
+      return v;
+    };
+    for (const el of elements) {
+      for (let i = 0; i < el.count; i++) {
+        let x = 0, y = 0, z = 0, face = null;
+        for (const pr of el.props) {
+          if (pr.list) {
+            const n = read(pr.countType);
+            const arr = new Array(n);
+            for (let k = 0; k < n; k++) arr[k] = read(pr.type);
+            if (pr.name === 'vertex_indices' || pr.name === 'vertex_index') face = arr;
+          } else {
+            const v = read(pr.type);
+            if (pr.name === 'x') x = v;
+            else if (pr.name === 'y') y = v;
+            else if (pr.name === 'z') z = v;
+          }
+        }
+        if (el.name === 'vertex') verts.push(x, y, z);
+        else if (el.name === 'face' && face) for (let k = 1; k < face.length - 1; k++) tris.push(face[0], face[k], face[k + 1]);
+      }
+    }
+  }
+  if (tris.length < 3) throw new Error('PLY file has no faces (point clouds are not supported).');
+  const out = new Float32Array(tris.length * 3);
+  for (let i = 0; i < tris.length; i++) {
+    const v = tris[i] * 3;
+    out[i * 3] = verts[v];
+    out[i * 3 + 1] = verts[v + 1];
+    out[i * 3 + 2] = verts[v + 2];
+  }
+  return { positions: out, format: `PLY (${format.replace(/_/g, ' ')})` };
+}
+
+function parseModelFile(fileName, buffer) {
+  const ext = (fileName.split('.').pop() || '').toLowerCase();
+  if (ext === 'stl') return parseSTL(buffer);
+  if (ext === 'obj') return parseOBJ(new TextDecoder('utf-8').decode(buffer));
+  if (ext === 'ply') return parsePLY(buffer);
+  if (['step', 'stp', 'iges', 'igs'].includes(ext)) {
+    throw new Error('STEP/IGES are B-rep CAD formats that need a CAD kernel to tessellate. Export the model as STL (binary) or OBJ from your CAD tool and upload that instead.');
+  }
+  throw new Error(`Unsupported file type ".${ext}". Use STL, OBJ or PLY.`);
+}
+
+// Drop degenerate / NaN triangles
+function sanitizeTriangles(pos) {
+  const n = pos.length / 9;
+  let bad = 0;
+  for (let t = 0; t < n; t++) {
+    for (let j = 0; j < 9; j++) if (!Number.isFinite(pos[t * 9 + j])) { bad++; break; }
+  }
+  if (!bad) return pos;
+  const out = new Float32Array((n - bad) * 9);
+  let k = 0;
+  for (let t = 0; t < n; t++) {
+    let ok = true;
+    for (let j = 0; j < 9; j++) if (!Number.isFinite(pos[t * 9 + j])) { ok = false; break; }
+    if (ok) { out.set(pos.subarray(t * 9, t * 9 + 9), k); k += 9; }
+  }
+  return out;
+}
+
+function computeBBox(pos) {
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < pos.length; i += 3) {
+    for (let a = 0; a < 3; a++) {
+      const v = pos[i + a];
+      if (v < min[a]) min[a] = v;
+      if (v > max[a]) max[a] = v;
+    }
+  }
+  return { min, max, size: [max[0] - min[0], max[1] - min[1], max[2] - min[2]] };
+}
+
+// ---------------------------------------------------------------------------
+// 1B. AUTO-ORIENTATION: thin axis → up (Y), mirror-symmetric axis → span (Z),
+//     remaining axis → length (X, nose at −X so the wind blows along +X)
+// ---------------------------------------------------------------------------
+function detectOrientation(pos, bbox) {
+  const ext = bbox.size;
+  const c = [0, 1, 2].map((a) => 0.5 * (bbox.min[a] + bbox.max[a]));
+  const order = [0, 1, 2].sort((p, q) => ext[p] - ext[q]);
+  const t = order[0];
+  const [a, b] = [order[1], order[2]];
+  const nV = pos.length / 3;
+  const step = Math.max(1, Math.floor(nV / 300000));
+
+  // Top-projection occupancy for the mirror-symmetry test
+  const N = 64;
+  const occ = new Uint8Array(N * N);
+  for (let i = 0; i < nV; i += step) {
+    const ia = Math.min(N - 1, Math.floor(((pos[i * 3 + a] - bbox.min[a]) / Math.max(ext[a], 1e-9)) * N));
+    const ib = Math.min(N - 1, Math.floor(((pos[i * 3 + b] - bbox.min[b]) / Math.max(ext[b], 1e-9)) * N));
+    occ[ia * N + ib] = 1;
+  }
+  let tot = 0, ma = 0, mb = 0;
+  for (let i = 0; i < N; i++) {
+    for (let j = 0; j < N; j++) {
+      if (!occ[i * N + j]) continue;
+      tot++;
+      if (occ[(N - 1 - i) * N + j]) ma++;
+      if (occ[i * N + (N - 1 - j)]) mb++;
+    }
+  }
+  const sa = ma / Math.max(tot, 1);
+  const sb = mb / Math.max(tot, 1);
+  let span;
+  if (sa > sb + 0.03) span = a;
+  else if (sb > sa + 0.03) span = b;
+  else span = ext[a] >= ext[b] ? a : b;
+  const len = span === a ? b : a;
+
+  // Slice along the length axis: vertical extent per slice (a fin marks the tail)
+  const S = 24;
+  const tMin = new Float64Array(S).fill(Infinity);
+  const tMax = new Float64Array(S).fill(-Infinity);
+  let wingSum = 0, wingCnt = 0, tipLenSum = 0, tipCnt = 0;
+  const halfSpan = 0.5 * ext[span];
+  for (let i = 0; i < nV; i += step) {
+    const l = pos[i * 3 + len];
+    const tv = pos[i * 3 + t];
+    const s = Math.abs(pos[i * 3 + span] - c[span]);
+    const k = Math.min(S - 1, Math.floor(((l - bbox.min[len]) / Math.max(ext[len], 1e-9)) * S));
+    if (tv < tMin[k]) tMin[k] = tv;
+    if (tv > tMax[k]) tMax[k] = tv;
+    if (s > 0.55 * halfSpan) { wingSum += tv; wingCnt++; }
+    if (s > 0.85 * halfSpan) { tipLenSum += l; tipCnt++; }
+  }
+  const heights = [];
+  let finK = -1, finH = -Infinity;
+  for (let k = 0; k < S; k++) {
+    if (!Number.isFinite(tMin[k])) continue;
+    const h = tMax[k] - tMin[k];
+    heights.push(h);
+    if (h > finH) { finH = h; finK = k; }
+  }
+  heights.sort((p, q) => p - q);
+  const medH = heights.length ? heights[Math.floor(heights.length / 2)] : 0;
+  const wingLevel = wingCnt ? wingSum / wingCnt : c[t];
+
+  // Airfoil cue: on the outer wing, max thickness sits at ~25–40 % chord (nearer the nose)
+  const B = 6, SL = 16;
+  const bl = [], bh = [];
+  for (let q = 0; q < B; q++) { bl.push([Infinity, -Infinity]); bh.push({ mn: new Float64Array(SL).fill(Infinity), mx: new Float64Array(SL).fill(-Infinity) }); }
+  const sBin = (s) => Math.floor(((s / halfSpan - 0.4) / 0.5) * B);
+  for (let i = 0; i < nV; i += step) {
+    const q = sBin(Math.abs(pos[i * 3 + span] - c[span]));
+    if (q < 0 || q >= B) continue;
+    const l = pos[i * 3 + len];
+    if (l < bl[q][0]) bl[q][0] = l;
+    if (l > bl[q][1]) bl[q][1] = l;
+  }
+  for (let i = 0; i < nV; i += step) {
+    const q = sBin(Math.abs(pos[i * 3 + span] - c[span]));
+    if (q < 0 || q >= B || !(bl[q][1] > bl[q][0])) continue;
+    const j = Math.min(SL - 1, Math.floor(((pos[i * 3 + len] - bl[q][0]) / (bl[q][1] - bl[q][0])) * SL));
+    const tv = pos[i * 3 + t];
+    if (tv < bh[q].mn[j]) bh[q].mn[j] = tv;
+    if (tv > bh[q].mx[j]) bh[q].mx[j] = tv;
+  }
+  let fSum = 0, fCnt = 0;
+  for (let q = 0; q < B; q++) {
+    let best = -1, bestH = -Infinity;
+    for (let j = 0; j < SL; j++) {
+      const hgt = bh[q].mx[j] - bh[q].mn[j];
+      if (Number.isFinite(hgt) && hgt > bestH) { bestH = hgt; best = j; }
+    }
+    if (best >= 0) { fSum += (best + 0.5) / SL; fCnt++; }
+  }
+  const fThick = fCnt ? fSum / fCnt : 0.5;
+
+  let tailSign = 1; // +1 → tail toward +len
+  let upSign = 1;
+  const hasFin = finK >= 0 && finH > 1.8 * medH && (finK < S * 0.3 || finK > S * 0.7);
+  if (hasFin) {
+    tailSign = finK > S / 2 ? 1 : -1;
+    upSign = tMax[finK] - wingLevel >= wingLevel - tMin[finK] ? 1 : -1;
+  } else if (fCnt >= 2 && Math.abs(fThick - 0.5) > 0.06) {
+    tailSign = fThick < 0.5 ? 1 : -1;
+  } else if (tipCnt) {
+    tailSign = tipLenSum / tipCnt >= c[len] ? 1 : -1; // swept-back tips sit aft
+  }
+
+  const ex = [0, 0, 0]; ex[len] = tailSign;
+  const ey = [0, 0, 0]; ey[t] = upSign;
+  const ez = [ex[1] * ey[2] - ex[2] * ey[1], ex[2] * ey[0] - ex[0] * ey[2], ex[0] * ey[1] - ex[1] * ey[0]];
+  return { R: [ex, ey, ez], center: c, info: { spanAxis: 'XYZ'[span], upAxis: 'XYZ'[t], lengthAxis: 'XYZ'[len], hasFin, symmetry: Math.max(sa, sb) } };
+}
+
+// Transform raw positions into the body frame (display units, centered)
+function toBodyFrame(pos, R, center, scale) {
+  const out = new Float32Array(pos.length);
+  for (let i = 0; i < pos.length; i += 3) {
+    const x = pos[i] - center[0], y = pos[i + 1] - center[1], z = pos[i + 2] - center[2];
+    out[i] = (R[0][0] * x + R[0][1] * y + R[0][2] * z) * scale;
+    out[i + 1] = (R[1][0] * x + R[1][1] * y + R[1][2] * z) * scale;
+    out[i + 2] = (R[2][0] * x + R[2][1] * y + R[2][2] * z) * scale;
+  }
+  // re-center on bbox
+  const bb = computeBBox(out);
+  const cx = 0.5 * (bb.min[0] + bb.max[0]), cy = 0.5 * (bb.min[1] + bb.max[1]), cz = 0.5 * (bb.min[2] + bb.max[2]);
+  for (let i = 0; i < out.length; i += 3) { out[i] -= cx; out[i + 1] -= cy; out[i + 2] -= cz; }
+  return out;
+}
+
+// 90° / 180° re-orientation in the body frame (user "Align" buttons)
+function rotateBody(pos, axis, quarterTurns) {
+  const q = ((quarterTurns % 4) + 4) % 4;
+  const out = new Float32Array(pos.length);
+  const cs = [1, 0, -1, 0][q], sn = [0, 1, 0, -1][q];
+  for (let i = 0; i < pos.length; i += 3) {
+    const x = pos[i], y = pos[i + 1], z = pos[i + 2];
+    if (axis === 'x') { out[i] = x; out[i + 1] = cs * y - sn * z; out[i + 2] = sn * y + cs * z; }
+    else if (axis === 'y') { out[i] = cs * x + sn * z; out[i + 1] = y; out[i + 2] = -sn * x + cs * z; }
+    else { out[i] = cs * x - sn * y; out[i + 1] = sn * x + cs * y; out[i + 2] = z; }
+  }
+  return out;
+}
+
+// Face normals (Int8, normalized) + barycentric coordinates for the wireframe shader
+function buildRenderAttributes(pos) {
+  const n = pos.length / 9;
+  const normals = new Int8Array(pos.length);
+  const bary = new Uint8Array(pos.length);
+  for (let t = 0; t < n; t++) {
+    const o = t * 9;
+    const ux = pos[o + 3] - pos[o], uy = pos[o + 4] - pos[o + 1], uz = pos[o + 5] - pos[o + 2];
+    const vx = pos[o + 6] - pos[o], vy = pos[o + 7] - pos[o + 1], vz = pos[o + 8] - pos[o + 2];
+    let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const l = Math.hypot(nx, ny, nz) || 1;
+    nx = Math.round((nx / l) * 127); ny = Math.round((ny / l) * 127); nz = Math.round((nz / l) * 127);
+    for (let k = 0; k < 3; k++) {
+      normals[o + k * 3] = nx; normals[o + k * 3 + 1] = ny; normals[o + k * 3 + 2] = nz;
+      bary[o + k * 3 + k] = 255;
+    }
+  }
+  return { normals, bary };
+}
+
+// ---------------------------------------------------------------------------
+// 1C. VOXELIZATION + SIGNED DISTANCE FIELD (Felzenszwalb exact EDT)
+// ---------------------------------------------------------------------------
+function edt1d(f, n, d, v, z) {
+  let k = 0;
+  v[0] = 0; z[0] = -Infinity; z[1] = Infinity;
+  for (let q = 1; q < n; q++) {
+    let s = (f[q] + q * q - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+    while (s <= z[k]) {
+      k--;
+      s = (f[q] + q * q - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+    }
+    k++; v[k] = q; z[k] = s; z[k + 1] = Infinity;
+  }
+  k = 0;
+  for (let q = 0; q < n; q++) {
+    while (z[k + 1] < q) k++;
+    const dq = q - v[k];
+    d[q] = dq * dq + f[v[k]];
+  }
+}
+
+function edt3d(feature, nx, ny, nz) {
+  const BIG = 1e10;
+  const N = nx * ny * nz;
+  const g = new Float32Array(N);
+  for (let i = 0; i < N; i++) g[i] = feature[i] ? 0 : BIG;
+  const m = Math.max(nx, ny, nz);
+  const f = new Float64Array(m), d = new Float64Array(m), v = new Int32Array(m), z = new Float64Array(m + 1);
+  // x
+  for (let iz = 0; iz < nz; iz++) for (let iy = 0; iy < ny; iy++) {
+    const base = nx * (iy + ny * iz);
+    for (let ix = 0; ix < nx; ix++) f[ix] = g[base + ix];
+    edt1d(f, nx, d, v, z);
+    for (let ix = 0; ix < nx; ix++) g[base + ix] = d[ix];
+  }
+  // y
+  for (let iz = 0; iz < nz; iz++) for (let ix = 0; ix < nx; ix++) {
+    for (let iy = 0; iy < ny; iy++) f[iy] = g[ix + nx * (iy + ny * iz)];
+    edt1d(f, ny, d, v, z);
+    for (let iy = 0; iy < ny; iy++) g[ix + nx * (iy + ny * iz)] = d[iy];
+  }
+  // z
+  for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+    for (let iz = 0; iz < nz; iz++) f[iz] = g[ix + nx * (iy + ny * iz)];
+    edt1d(f, nz, d, v, z);
+    for (let iz = 0; iz < nz; iz++) g[ix + nx * (iy + ny * iz)] = d[iz];
+  }
+  return g;
+}
+
+function buildVoxelSDF(pos, bbox, targetRes = 150) {
+  const maxDim = Math.max(...bbox.size);
+  const pad = 0.1 * maxDim;
+  const h = (maxDim + 2 * pad) / targetRes;
+  const origin = bbox.min.map((m) => m - pad);
+  const nx = Math.ceil((bbox.size[0] + 2 * pad) / h) + 1;
+  const ny = Math.ceil((bbox.size[1] + 2 * pad) / h) + 1;
+  const nz = Math.ceil((bbox.size[2] + 2 * pad) / h) + 1;
+  const N = nx * ny * nz;
+  const surf = new Uint8Array(N);
+  const inv = 1 / h;
+  const mark = (x, y, z) => {
+    const ix = Math.floor((x - origin[0]) * inv), iy = Math.floor((y - origin[1]) * inv), iz = Math.floor((z - origin[2]) * inv);
+    if (ix >= 0 && iy >= 0 && iz >= 0 && ix < nx && iy < ny && iz < nz) surf[ix + nx * (iy + ny * iz)] = 1;
+  };
+  const nT = pos.length / 9;
+  let wetArea = 0;
+  for (let t = 0; t < nT; t++) {
+    const o = t * 9;
+    const ax = pos[o], ay = pos[o + 1], az = pos[o + 2];
+    const ux = pos[o + 3] - ax, uy = pos[o + 4] - ay, uz = pos[o + 5] - az;
+    const vx = pos[o + 6] - ax, vy = pos[o + 7] - ay, vz = pos[o + 8] - az;
+    const cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
+    wetArea += 0.5 * Math.sqrt(cx * cx + cy * cy + cz * cz);
+    const e = Math.sqrt(Math.max(ux * ux + uy * uy + uz * uz, vx * vx + vy * vy + vz * vz, (ux - vx) ** 2 + (uy - vy) ** 2 + (uz - vz) ** 2));
+    if (e < 0.5 * h) {
+      mark(ax, ay, az); mark(ax + ux, ay + uy, az + uz); mark(ax + vx, ay + vy, az + vz);
+    } else {
+      const s = Math.min(400, Math.ceil(e / (0.35 * h)));
+      for (let i = 0; i <= s; i++) for (let j = 0; j <= s - i; j++) {
+        const a = i / s, b = j / s;
+        mark(ax + ux * a + vx * b, ay + uy * a + vy * b, az + uz * a + vz * b);
+      }
+    }
+  }
+  // Flood-fill the exterior from the domain boundary
+  const ext = new Uint8Array(N);
+  const queue = new Int32Array(N);
+  let head = 0, tail = 0;
+  const push = (i) => { if (!surf[i] && !ext[i]) { ext[i] = 1; queue[tail++] = i; } };
+  for (let iz = 0; iz < nz; iz++) for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+    if (ix === 0 || iy === 0 || iz === 0 || ix === nx - 1 || iy === ny - 1 || iz === nz - 1) push(ix + nx * (iy + ny * iz));
+  }
+  const sxy = nx * ny;
+  while (head < tail) {
+    const i = queue[head++];
+    const ix = i % nx, iy = Math.floor(i / nx) % ny, iz = Math.floor(i / sxy);
+    if (ix > 0) push(i - 1);
+    if (ix < nx - 1) push(i + 1);
+    if (iy > 0) push(i - nx);
+    if (iy < ny - 1) push(i + nx);
+    if (iz > 0) push(i - sxy);
+    if (iz < nz - 1) push(i + sxy);
+  }
+  const solid = new Uint8Array(N);
+  let solidCount = 0;
+  for (let i = 0; i < N; i++) if (!ext[i]) { solid[i] = 1; solidCount++; }
+  const dOut = edt3d(solid, nx, ny, nz);
+  const dIn = edt3d(ext, nx, ny, nz);
+  const sdf = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    sdf[i] = solid[i] ? -(Math.sqrt(dIn[i]) - 0.5) * h : (Math.sqrt(dOut[i]) - 0.5) * h;
+  }
+  return { nx, ny, nz, h, origin, sdf, solid, wetArea, volume: solidCount * h * h * h };
+}
+
+function sampleSDF(g, x, y, z) {
+  const fx = (x - g.origin[0]) / g.h - 0.5, fy = (y - g.origin[1]) / g.h - 0.5, fz = (z - g.origin[2]) / g.h - 0.5;
+  if (fx < 0 || fy < 0 || fz < 0 || fx >= g.nx - 1 || fy >= g.ny - 1 || fz >= g.nz - 1) return 1e3;
+  const ix = Math.floor(fx), iy = Math.floor(fy), iz = Math.floor(fz);
+  const tx = fx - ix, ty = fy - iy, tz = fz - iz;
+  const nx = g.nx, sxy = g.nx * g.ny, s = g.sdf;
+  const i0 = ix + nx * iy + sxy * iz;
+  const c00 = s[i0] * (1 - tx) + s[i0 + 1] * tx;
+  const c10 = s[i0 + nx] * (1 - tx) + s[i0 + nx + 1] * tx;
+  const c01 = s[i0 + sxy] * (1 - tx) + s[i0 + sxy + 1] * tx;
+  const c11 = s[i0 + sxy + nx] * (1 - tx) + s[i0 + sxy + nx + 1] * tx;
+  return (c00 * (1 - ty) + c10 * ty) * (1 - tz) + (c01 * (1 - ty) + c11 * ty) * tz;
+}
+
+// ---------------------------------------------------------------------------
+// 1D. BIOT–SAVART KERNELS (unit-strength vortex segments with smoothed core)
+// ---------------------------------------------------------------------------
+const INV4PI = 1 / (4 * Math.PI);
+function segInduced(px, py, pz, ax, ay, az, bx, by, bz, rc2, out, G) {
+  const r1x = px - ax, r1y = py - ay, r1z = pz - az;
+  const r2x = px - bx, r2y = py - by, r2z = pz - bz;
+  const cx = r1y * r2z - r1z * r2y, cy = r1z * r2x - r1x * r2z, cz = r1x * r2y - r1y * r2x;
+  const r0x = bx - ax, r0y = by - ay, r0z = bz - az;
+  const r0sq = r0x * r0x + r0y * r0y + r0z * r0z;
+  const den = cx * cx + cy * cy + cz * cz + rc2 * r0sq;
+  const r1n = Math.sqrt(r1x * r1x + r1y * r1y + r1z * r1z), r2n = Math.sqrt(r2x * r2x + r2y * r2y + r2z * r2z);
+  if (den < 1e-14 || r1n < 1e-9 || r2n < 1e-9) return;
+  const k = (G * INV4PI * ((r0x * r1x + r0y * r1y + r0z * r1z) / r1n - (r0x * r2x + r0y * r2y + r0z * r2z) / r2n)) / den;
+  out[0] += k * cx; out[1] += k * cy; out[2] += k * cz;
+}
+// Semi-infinite vortex starting at A and running to infinity along unit vector u
+function semiInduced(px, py, pz, ax, ay, az, ux, uy, uz, rc2, out, G) {
+  const r1x = px - ax, r1y = py - ay, r1z = pz - az;
+  const r1n = Math.sqrt(r1x * r1x + r1y * r1y + r1z * r1z);
+  if (r1n < 1e-9) return;
+  const cx = r1y * uz - r1z * uy, cy = r1z * ux - r1x * uz, cz = r1x * uy - r1y * ux;
+  const den = cx * cx + cy * cy + cz * cz + rc2;
+  if (den < 1e-14) return;
+  const k = (-G * INV4PI * (1 + (ux * r1x + uy * r1y + uz * r1z) / r1n)) / den;
+  out[0] += k * cx; out[1] += k * cy; out[2] += k * cz;
+}
+// Horseshoe: from +∞ into A, A→B (bound), B → +∞ along u
+function horseshoeInduced(px, py, pz, ax, ay, az, bx, by, bz, ux, uy, uz, rcB2, rcT2, out, G) {
+  semiInduced(px, py, pz, ax, ay, az, ux, uy, uz, rcT2, out, -G);
+  segInduced(px, py, pz, ax, ay, az, bx, by, bz, rcB2, out, G);
+  semiInduced(px, py, pz, bx, by, bz, ux, uy, uz, rcT2, out, G);
+}
+
+function luSolve(A, n, rhsList) {
+  const piv = new Int32Array(n);
+  for (let i = 0; i < n; i++) piv[i] = i;
+  for (let k = 0; k < n; k++) {
+    let p = k, maxv = Math.abs(A[k * n + k]);
+    for (let i = k + 1; i < n; i++) { const v = Math.abs(A[i * n + k]); if (v > maxv) { maxv = v; p = i; } }
+    if (maxv < 1e-14) { A[k * n + k] = 1e-14; }
+    if (p !== k) {
+      for (let j = 0; j < n; j++) { const tmp = A[k * n + j]; A[k * n + j] = A[p * n + j]; A[p * n + j] = tmp; }
+      const tp = piv[k]; piv[k] = piv[p]; piv[p] = tp;
+    }
+    const akk = A[k * n + k];
+    for (let i = k + 1; i < n; i++) {
+      const f = (A[i * n + k] /= akk);
+      if (f === 0) continue;
+      const ri = i * n, rk = k * n;
+      for (let j = k + 1; j < n; j++) A[ri + j] -= f * A[rk + j];
+    }
+  }
+  return rhsList.map((rhs) => {
+    const x = new Float64Array(n);
+    for (let i = 0; i < n; i++) x[i] = rhs[piv[i]];
+    for (let i = 0; i < n; i++) { let s = x[i]; for (let j = 0; j < i; j++) s -= A[i * n + j] * x[j]; x[i] = s; }
+    for (let i = n - 1; i >= 0; i--) { let s = x[i]; for (let j = i + 1; j < n; j++) s -= A[i * n + j] * x[j]; x[i] = s / A[i * n + i]; }
+    return x;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 1E. FULL GEOMETRY ANALYSIS: planform stations, reference wing, VLM solve
+// ---------------------------------------------------------------------------
+function analyzeGeometry(pos, onStage) {
+  const t0 = Date.now();
+  const bbox = computeBBox(pos);
+  onStage && onStage('Voxelizing surface & building signed-distance field…');
+  const grid = buildVoxelSDF(pos, bbox);
+  const { nx, ny, nz, h, origin, solid } = grid;
+
+  // Column (x,z) data: occupancy + precise upper/lower surface from vertices
+  const colTop = new Float32Array(nx * nz).fill(-Infinity);
+  const colBot = new Float32Array(nx * nz).fill(Infinity);
+  const colOcc = new Uint8Array(nx * nz);
+  for (let iz = 0; iz < nz; iz++) for (let ix = 0; ix < nx; ix++) {
+    for (let iy = 0; iy < ny; iy++) {
+      if (solid[ix + nx * (iy + ny * iz)]) {
+        const c = ix + nx * iz;
+        colOcc[c] = 1;
+        const yv = origin[1] + (iy + 0.5) * h;
+        if (yv + 0.5 * h > colTop[c]) colTop[c] = yv + 0.5 * h;
+        if (yv - 0.5 * h < colBot[c]) colBot[c] = yv - 0.5 * h;
+      }
+    }
+  }
+  const vTop = new Float32Array(nx * nz).fill(-Infinity);
+  const vBot = new Float32Array(nx * nz).fill(Infinity);
+  for (let i = 0; i < pos.length; i += 3) {
+    const ix = Math.floor((pos[i] - origin[0]) / h), iz = Math.floor((pos[i + 2] - origin[2]) / h);
+    const c = ix + nx * iz;
+    if (pos[i + 1] > vTop[c]) vTop[c] = pos[i + 1];
+    if (pos[i + 1] < vBot[c]) vBot[c] = pos[i + 1];
+  }
+  let projCells = 0;
+  for (let c = 0; c < nx * nz; c++) {
+    if (Number.isFinite(vTop[c])) { colOcc[c] = 1; colTop[c] = vTop[c]; colBot[c] = vBot[c]; }
+    if (colOcc[c]) projCells++;
+  }
+  const projArea = projCells * h * h;
+
+  // Spanwise stations
+  onStage && onStage('Extracting planform, sweep and thickness…');
+  const zMin = bbox.min[2], zMax = bbox.max[2];
+  const Ns = 40;
+  const dz = (zMax - zMin) / Ns;
+  const Lx = bbox.size[0];
+  const stations = [];
+  for (let k = 0; k < Ns; k++) {
+    const z0 = zMin + k * dz, z1 = z0 + dz;
+    let iz0 = Math.ceil((z0 - origin[2]) / h - 0.5);
+    let iz1 = Math.floor((z1 - origin[2]) / h - 0.5 - 1e-9);
+    if (iz1 < iz0) iz0 = iz1 = Math.round((0.5 * (z0 + z1) - origin[2]) / h - 0.5);
+    iz0 = Math.max(0, Math.min(nz - 1, iz0));
+    iz1 = Math.max(iz0, Math.min(nz - 1, iz1));
+    const cnt = iz1 - iz0 + 1;
+    const covered = new Uint8Array(nx);
+    const yc = new Float32Array(nx);
+    const th = new Float32Array(nx);
+    for (let ix = 0; ix < nx; ix++) {
+      let occ = 0, ys = 0, ts = 0;
+      for (let iz = iz0; iz <= iz1; iz++) {
+        const c = ix + nx * iz;
+        if (colOcc[c]) { occ++; ys += 0.5 * (colTop[c] + colBot[c]); ts += colTop[c] - colBot[c]; }
+      }
+      if (occ > 0) { yc[ix] = ys / occ; th[ix] = ts / occ; }
+      if (occ >= 0.5 * cnt) covered[ix] = 1;
+    }
+    for (let ix = 1; ix < nx - 1; ix++) if (!covered[ix] && covered[ix - 1] && covered[ix + 1]) covered[ix] = 1;
+    const runs = [];
+    let s = -1;
+    for (let ix = 0; ix <= nx; ix++) {
+      const cv = ix < nx && covered[ix];
+      if (cv && s < 0) s = ix;
+      if (!cv && s >= 0) {
+        if (ix - s >= 2) {
+          let tmax = 0, ysum = 0;
+          for (let q = s; q < ix; q++) { tmax = Math.max(tmax, th[q]); ysum += yc[q]; }
+          runs.push({ ixs: s, ixe: ix - 1, xs: origin[0] + s * h, xe: origin[0] + ix * h, tmax, yMean: ysum / (ix - s) });
+        }
+        s = -1;
+      }
+    }
+    runs.forEach((r) => { r.c = r.xe - r.xs; r.tc = r.tmax / Math.max(r.c, 1e-6); });
+    stations.push({ k, z0, z1, zc: 0.5 * (z0 + z1), yc, th, runs });
+  }
+  const ycAt = (st, x, run) => {
+    let f = (x - origin[0]) / h - 0.5;
+    if (run) f = Math.max(run.ixs, Math.min(run.ixe, f));
+    const i = Math.max(0, Math.min(nx - 2, Math.floor(f)));
+    const t = Math.max(0, Math.min(1, f - i));
+    return st.yc[i] * (1 - t) + st.yc[i + 1] * t;
+  };
+
+  // Reference wing: fit chord & quarter-chord line over 30–90 % semi-span
+  const halfB = 0.5 * (zMax - zMin);
+  const zMid = 0.5 * (zMax + zMin);
+  const fitPts = [];
+  for (const st of stations) {
+    const eta = Math.abs(st.zc - zMid) / halfB;
+    if (eta < 0.3 || eta > 0.9 || !st.runs.length) continue;
+    const main = st.runs.reduce((p, q) => (q.c > p.c ? q : p));
+    fitPts.push({ s: Math.abs(st.zc - zMid), c: main.c, xqc: main.xs + 0.25 * main.c, tc: main.tc });
+  }
+  const linfit = (xs, ys) => {
+    const n = xs.length;
+    const mx = xs.reduce((a, b) => a + b, 0) / n, my = ys.reduce((a, b) => a + b, 0) / n;
+    let sxx = 0, sxy = 0;
+    for (let i = 0; i < n; i++) { sxx += (xs[i] - mx) ** 2; sxy += (xs[i] - mx) * (ys[i] - my); }
+    const b = sxx > 1e-12 ? sxy / sxx : 0;
+    return { a: my - b * mx, b };
+  };
+  let Sref, cMAC, tanSweep = 0, tcAvg = 0.12, c0, c1, xqc0;
+  if (fitPts.length >= 3) {
+    const cf = linfit(fitPts.map((p) => p.s), fitPts.map((p) => p.c));
+    const xf = linfit(fitPts.map((p) => p.s), fitPts.map((p) => p.xqc));
+    c0 = Math.max(cf.a, 0.2 * Math.max(...fitPts.map((p) => p.c)));
+    c1 = cf.b;
+    const cTip = Math.max(0.15 * c0, c0 + c1 * halfB);
+    c1 = (cTip - c0) / halfB;
+    Sref = 2 * halfB * c0 + c1 * halfB * halfB;
+    const intC2 = c0 * c0 * halfB + c0 * c1 * halfB * halfB + (c1 * c1 * halfB ** 3) / 3;
+    cMAC = (2 * intC2) / Sref;
+    tanSweep = xf.b;
+    xqc0 = xf.a;
+    tcAvg = fitPts.reduce((a, p) => a + p.tc, 0) / fitPts.length;
+  } else {
+    Sref = projArea;
+    cMAC = projArea / Math.max(2 * halfB, 1e-6);
+    c0 = cMAC; c1 = 0; xqc0 = bbox.min[0] + 0.4 * Lx;
+  }
+  tcAvg = Math.max(0.02, Math.min(0.4, tcAvg));
+  const AR = (4 * halfB * halfB) / Sref;
+  const lambda = Math.max(0.05, (c0 + c1 * halfB) / c0);
+  const sMAC = (halfB / 3) * ((1 + 2 * lambda) / (1 + lambda));
+  const xQcMAC = xqc0 + tanSweep * sMAC;
+  const xRef = xQcMAC; // CG assumed at 25 % MAC
+
+  // Vortex-lattice panels
+  onStage && onStage('Solving vortex lattice on your planform…');
+  const panels = [];
+  const dxTarget = Lx / 30;
+  stations.forEach((st) => {
+    st.runs.forEach((run, ri) => {
+      const np = Math.max(2, Math.min(6, Math.round(run.c / dxTarget)));
+      const dx = run.c / np;
+      for (let p = 0; p < np; p++) {
+        const xl = run.xs + p * dx, xr = xl + dx;
+        const slope = Math.max(-0.35, Math.min(0.35, (ycAt(st, xr, run) - ycAt(st, xl, run)) / dx));
+        const y = ycAt(st, xl + 0.5 * dx, run);
+        panels.push({ st: st.k, run: ri, xl, xr, dx, xb: xl + 0.25 * dx, xc: xl + 0.75 * dx, y, z0: st.z0, z1: st.z1, zc: st.zc, slope });
+      }
+    });
+  });
+  const n = panels.length;
+  const A = new Float64Array(n * n);
+  const rhsA = new Float64Array(n), rhsC = new Float64Array(n);
+  const tmp = [0, 0, 0];
+  for (let i = 0; i < n; i++) {
+    const P = panels[i];
+    const nl = Math.hypot(P.slope, 1);
+    const nX = -P.slope / nl, nY = 1 / nl;
+    rhsA[i] = -nY; rhsC[i] = -nX;
+    for (let j = 0; j < n; j++) {
+      const Q = panels[j];
+      tmp[0] = tmp[1] = tmp[2] = 0;
+      const rc2 = (0.05 * dz) ** 2;
+      horseshoeInduced(P.xc, P.y, P.zc, Q.xb, Q.y, Q.z0, Q.xb, Q.y, Q.z1, 1, 0, 0, rc2, rc2, tmp, 1);
+      A[i * n + j] = tmp[0] * nX + tmp[1] * nY;
+    }
+  }
+  const [GamA, GamC] = n ? luSolve(A, n, [rhsA, rhsC]) : [new Float64Array(0), new Float64Array(0)];
+
+  // Per-run sectional data (for loads, ΔCp texture & charts)
+  const runData = stations.map((st) => st.runs.map((r) => ({ ...r, gA: 0, gC: 0, xbA: 0, xbC: 0 })));
+  const GsA = new Float64Array(Ns), GsC = new Float64Array(Ns);
+  for (let i = 0; i < n; i++) {
+    const P = panels[i];
+    const rd = runData[P.st][P.run];
+    rd.gA += -GamA[i]; rd.gC += -GamC[i];
+    rd.xbA += -GamA[i] * P.xb; rd.xbC += -GamC[i] * P.xb;
+    GsA[P.st] += -GamA[i]; GsC[P.st] += -GamC[i];
+  }
+  runData.forEach((rs) => rs.forEach((r) => {
+    r.clA = (2 * r.gA) / r.c; r.clC = (2 * r.gC) / r.c;
+  }));
+
+  // Incompressible coefficients per unit sin(α) / cos(α) — referenced to Sref
+  let LA = 0, LC = 0, xLA = 0;
+  for (let i = 0; i < n; i++) {
+    const dZ = panels[i].z1 - panels[i].z0;
+    LA += -GamA[i] * dZ; LC += -GamC[i] * dZ; xLA += -GamA[i] * dZ * panels[i].xb;
+  }
+  const CLa = (2 * LA) / Sref, CLc = (2 * LC) / Sref;
+  const xNP = Math.abs(LA) > 1e-12 ? xLA / LA : xRef;
+  const zEdges = new Float64Array(Ns + 1);
+  for (let e = 0; e <= Ns; e++) zEdges[e] = zMin + e * dz;
+
+  const xLEmac = xQcMAC - 0.25 * cMAC;
+  onStage && onStage(`Analysis complete (${n} vortex panels)`);
+  return {
+    bbox, grid, stations, runData, panels, GamA, GamC, GsA, GsC, zEdges, Ns, dz,
+    projArea, wetArea: grid.wetArea, volume: grid.volume,
+    ref: { S: Sref, c: cMAC, b: 2 * halfB, AR, tanSweep, sweepDeg: (Math.atan(tanSweep) * 180) / Math.PI, tc: tcAvg, taper: lambda, xRef, xNP, xLEmac, zMid },
+    CLa, CLc, length: Lx, height: bbox.size[1], nPanels: n, ms: Date.now() - t0
+  };
+}
+
+// Aerodynamic loads at a given α (incompressible VLM, Γ already per unit V∞)
+function vlmLoads(an, alphaRad, scale) {
+  const sa = Math.sin(alphaRad), ca = Math.cos(alphaRad);
+  const { Ns, GsA, GsC, zEdges, dz, panels, GamA, GamC, ref } = an;
+  const G = new Float64Array(Ns);
+  for (let k = 0; k < Ns; k++) G[k] = scale * (sa * GsA[k] + ca * GsC[k]);
+  // Trefftz-plane downwash & induced drag
+  const w = new Float64Array(Ns);
+  let Di = 0, L = 0;
+  for (let k = 0; k < Ns; k++) {
+    const zk = 0.5 * (zEdges[k] + zEdges[k + 1]);
+    let s = 0;
+    for (let e = 0; e <= Ns; e++) {
+      const gr = e < Ns ? G[e] : 0, gl = e > 0 ? G[e - 1] : 0;
+      s += (gr - gl) / (zk - zEdges[e]);
+    }
+    w[k] = s / (2 * Math.PI);
+    Di += G[k] * w[k] * dz;
+    L += G[k] * dz;
+  }
+  // Pitching moment about xRef & center of pressure
+  let M = 0, Lx = 0, Lsum = 0;
+  for (let i = 0; i < panels.length; i++) {
+    const P = panels[i];
+    const g = scale * (sa * GamA[i] + ca * GamC[i]);
+    const dZ = P.z1 - P.z0;
+    M += g * dZ * ((P.xb - ref.xRef) * ca + P.y * sa);
+    Lx += -g * dZ * P.xb;
+    Lsum += -g * dZ;
+  }
+  return {
+    G, w,
+    CL: (2 * L) / ref.S,
+    CDi: Di / ref.S,
+    CM: (2 * M) / (ref.S * ref.c),
+    xCp: Math.abs(Lsum) > 1e-12 ? Lx / Lsum : ref.xRef
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1F. ATMOSPHERE + FULL AERODYNAMIC BUILD-UP (VLM + empirical drag)
+// ---------------------------------------------------------------------------
+function isaAtmosphere(altitude) {
+  const T0 = 288.15, P0 = 101325, L = 0.0065, R = 287.058, g0 = 9.80665;
+  let T, p;
+  if (altitude <= 11000) { T = T0 - L * altitude; p = P0 * Math.pow(T / T0, g0 / (L * R)); }
+  else {
+    T = 216.65;
     const p11 = P0 * Math.pow(216.65 / T0, g0 / (L * R));
-    pressure = p11 * Math.exp((-g0 * (altitude - 11000)) / (R * temperature));
+    p = p11 * Math.exp((-g0 * (altitude - 11000)) / (R * T));
   }
+  const rho = p / (R * T);
+  const a = Math.sqrt(1.4 * R * T);
+  const mu = (1.458e-6 * Math.pow(T, 1.5)) / (T + 110.4);
+  return { T, p, rho, a, mu };
+}
 
-  const density = pressure / (R * temperature);
-  const speedOfSound = Math.sqrt(gamma * R * temperature);
-  const velocity = Math.max(mach * speedOfSound, 1.0);
-  const dynamicPressure = 0.5 * density * velocity * velocity;
+function compressibilityFactor(an, mach) {
+  const A = Math.max(0.5, an.ref.AR);
+  const tL = an.ref.tanSweep;
+  const datcom = (M) => {
+    const b2 = Math.max(1 - M * M, 0.1);
+    return (2 * Math.PI * A) / (2 + Math.sqrt(4 + ((A * A * b2) / 0.9025) * (1 + (tL * tL) / b2)));
+  };
+  const sub = datcom(Math.min(mach, 0.95)) / datcom(0);
+  if (mach <= 0.95) return sub;
+  const clVlm = Math.max(0.5, an.CLa);
+  const supAt = (M) => {
+    const beta = Math.sqrt(M * M - 1);
+    return Math.max(0.35, Math.min(1.6, ((4 / beta) * Math.max(0.3, 1 - 1 / (2 * A * beta))) / clVlm));
+  };
+  if (mach >= 1.15) return supAt(mach);
+  const t = (mach - 0.95) / 0.2;
+  return sub * (1 - t) + supAt(1.15) * t;
+}
 
-  // 2. Sutherland's Law for Dynamic Viscosity (Pa·s)
-  const mu = (1.458e-6 * Math.pow(temperature, 1.5)) / (temperature + 110.4);
-  const reynolds = (density * velocity * Math.max(chord, 0.1)) / mu;
-
-  // 3. Schlichting Turbulent Flat-Plate Correlation for First Prism Layer Height (delta_y1)
-  const safeRe = Math.max(reynolds, 5e4);
-  const cf = Math.pow(2.0 * Math.log10(safeRe) - 0.65, -2.3);
-  const tauWall = 0.5 * density * velocity * velocity * cf;
-  const uTau = Math.sqrt(Math.max(tauWall / density, 1e-6));
-  const firstLayerHeightM = (targetYPlus * mu) / (density * uTau);
-  const firstLayerHeightUm = firstLayerHeightM * 1e6;
-
-  //Growth ratio & total boundary layer thickness
-  const growthRate = 1.2;
-  const totalBLThicknessMm =
-    firstLayerHeightM * ((Math.pow(growthRate, prismLayers) - 1) / (growthRate - 1)) * 1000;
-
-  // 4. Compressibility & Prandtl-Glauert / Ackeret Corrections
-  let betaFactor = 1.0;
-  if (mach < 0.85) {
-    betaFactor = 1.0 / Math.sqrt(Math.max(1.0 - mach * mach, 0.22));
-  } else if (mach <= 1.15) {
-    betaFactor = 2.05 - Math.abs(mach - 0.98) * 1.4;
-  } else {
-    betaFactor = 4.0 / (geom.clAlpha * Math.sqrt(Math.max(mach * mach - 1.0, 0.25)));
-  }
-
-  const aoaRad = (aoa * Math.PI) / 180;
-  const betaRad = (sideslip * Math.PI) / 180;
-
-  // Lift Coefficient with smooth post-stall dropoff
-  const rawCl = geom.clAlpha * betaFactor * (aoaRad + 0.024);
-  let stallFactor = 1.0;
-  if (Math.abs(aoa) > geom.stallAoa) {
-    const excess = Math.abs(aoa) - geom.stallAoa;
-    stallFactor = Math.max(0.28, Math.exp(-0.085 * excess * excess));
-  }
-  const CL = rawCl * stallFactor * Math.cos(betaRad);
-
-  // Wave drag (Lock's 4th power law in transonic + supersonic wave drag)
-  let cdWave = 0.0;
-  if (mach > geom.critMach) {
-    const dM = mach - geom.critMach;
-    cdWave = mach < 1.2 ? 20.0 * Math.pow(dM, 4) : 0.026 / Math.sqrt(Math.max(mach * mach - 1.0, 0.2));
-    cdWave = Math.min(cdWave, 0.095);
-  }
-
-  // Induced drag + separation drag
-  const cdInduced = (CL * CL) / (Math.PI * geom.aspectRatio * geom.oswaldE);
-  const cdSeparation =
-    Math.abs(aoa) > geom.stallAoa ? 0.015 * Math.pow(Math.abs(aoa) - geom.stallAoa, 1.6) : 0.0;
-  const cdSideslip = 0.045 * Math.sin(betaRad) * Math.sin(betaRad);
-  const cdParasitic = geom.cd0 + cdSideslip;
-  const CD = cdParasitic + cdInduced + cdWave + cdSeparation;
-  const LD = CD > 1e-5 ? CL / CD : 0.0;
-  const CM = -0.045 - 0.11 * CL + (mach > 0.85 ? -0.035 * (mach - 0.85) : 0);
-
-  // Center of Pressure fraction along Mean Aerodynamic Chord (shifts aft in transonic/supersonic)
-  const machShift = mach > 0.82 ? Math.min(0.18, (mach - 0.82) * 0.22) : 0;
-  const xCpFraction = Math.max(0.18, Math.min(0.58, 0.25 + machShift - aoa * 0.0025));
-
-  // Dimensional Forces in Newtons (L = q * S * CL, D = q * S * CD)
-  const liftN = dynamicPressure * refArea * CL;
-  const dragN = dynamicPressure * refArea * CD;
-  const sideForceN = -dynamicPressure * refArea * (0.65 * betaRad);
-  const resultantForceN = Math.sqrt(liftN * liftN + dragN * dragN + sideForceN * sideForceN);
-
-  // Drag Breakdown Percentages
-  const skinFrictionPct = Math.round(((cdParasitic + cdSeparation) / Math.max(CD, 1e-5)) * 100);
-  const inducedDragPct = Math.round((cdInduced / Math.max(CD, 1e-5)) * 100);
-  const waveDragPct = Math.max(0, 100 - skinFrictionPct - inducedDragPct);
-
-  // 3D Freestream Flow Vector [dx, dy, dz]
-  const flowVector = [
-    Number((Math.cos(aoaRad) * Math.cos(betaRad)).toFixed(4)),
-    Number(Math.sin(betaRad).toFixed(4)),
-    Number((Math.sin(aoaRad) * Math.cos(betaRad)).toFixed(4))
-  ];
-
-  // Mesh Cell Count & Solver Selection
-  const densityMultipliers = {
+function computeFlightAero(p) {
+  const { an, mach, aoa, sideslip, altitude, metersPerUnit, sRefOverride, cRefOverride, targetYPlus, prismLayers, meshDensity } = p;
+  const atm = isaAtmosphere(altitude);
+  const V = Math.max(mach * atm.a, 1);
+  const q = 0.5 * atm.rho * V * V;
+  const meshSpecs = {
     coarse: { cells: 680000, surfMax: 0.15, surfMin: 0.008, estMin: 1.2 },
     medium: { cells: 1850000, surfMax: 0.08, surfMin: 0.003, estMin: 2.5 },
     fine: { cells: 4400000, surfMax: 0.04, surfMin: 0.0012, estMin: 5.4 },
     ultra: { cells: 9200000, surfMax: 0.02, surfMin: 0.0005, estMin: 11.0 }
   };
-  const meshSpec = densityMultipliers[meshDensity] || densityMultipliers.medium;
+  const meshSpec = meshSpecs[meshDensity] || meshSpecs.medium;
   const totalCells = Math.round(meshSpec.cells * (1 + prismLayers / 25));
-
-  const solverType =
-    mach < 0.3
-      ? 'Pressure-Based Coupled (Incompressible)'
-      : 'Density-Based Implicit + Energy + Ideal Gas';
-
+  const solverType = mach < 0.3 ? 'Pressure-Based Coupled (Incompressible)' : 'Density-Based Implicit + Energy + Ideal Gas';
   let regimeLabel = 'Subsonic Incompressible';
   if (mach >= 0.3 && mach < 0.75) regimeLabel = 'Subsonic Compressible';
-  else if (mach >= 0.75 && mach < 1.2) regimeLabel = 'Transonic (Shock-Capturing)';
-  else if (mach >= 1.2) regimeLabel = 'Supersonic Compressible';
+  else if (mach >= 0.75 && mach < 1.2) regimeLabel = 'Transonic';
+  else if (mach >= 1.2) regimeLabel = 'Supersonic';
+
+  const mu = metersPerUnit;
+  const Sauto = an ? an.ref.S * mu * mu : 1;
+  const cAuto = an ? an.ref.c * mu : 1;
+  const Sref = sRefOverride > 0 ? sRefOverride : Sauto;
+  const cRef = cRefOverride > 0 ? cRefOverride : cAuto;
+  const reynolds = (atm.rho * V * Math.max(cRef, 0.01)) / atm.mu;
+
+  const safeRe = Math.max(reynolds, 5e4);
+  const cfBL = Math.pow(2.0 * Math.log10(safeRe) - 0.65, -2.3);
+  const uTau = Math.sqrt(Math.max((0.5 * atm.rho * V * V * cfBL) / atm.rho, 1e-8));
+  const firstLayerHeightM = (targetYPlus * atm.mu) / (atm.rho * uTau);
+  const growth = 1.2;
+  const totalBLThicknessMm = firstLayerHeightM * ((Math.pow(growth, prismLayers) - 1) / (growth - 1)) * 1000;
+
+  const alpha = (aoa * Math.PI) / 180;
+  const beta = (sideslip * Math.PI) / 180;
+  const flowVector = [
+    Number((Math.cos(alpha) * Math.cos(beta)).toFixed(4)),
+    Number(Math.sin(beta).toFixed(4)),
+    Number((Math.sin(alpha) * Math.cos(beta)).toFixed(4))
+  ];
+  const base = {
+    temperature: atm.T, pressure: atm.p, density: atm.rho, speedOfSound: atm.a, velocity: V, dynamicPressure: q, mu: atm.mu,
+    reynolds, firstLayerHeightM, firstLayerHeightUm: firstLayerHeightM * 1e6, totalBLThicknessMm,
+    totalCells, meshSpec, solverType, regimeLabel, flowVector, Sref, cRef, Sauto, cAuto
+  };
+  if (!an) return { ...base, hasModel: false };
+
+  const r = Sauto / Sref;
+  const fM = compressibilityFactor(an, mach);
+  const tc = an.ref.tc;
+  const cosL = 1 / Math.sqrt(1 + an.ref.tanSweep * an.ref.tanSweep);
+
+  const evalAt = (aRad) => {
+    const lin = vlmLoads(an, aRad, fM);
+    const CLaEff = Math.max(0.3, fM * an.CLa);
+    const alpha0 = -Math.atan2(an.CLc, an.CLa);
+    const clmax2d = Math.min(1.75, 1.05 + 3.2 * tc);
+    let CLmax = 0.88 * clmax2d * cosL * Math.max(0.5, 1 - 0.55 * Math.max(0, mach - 0.25));
+    let aStall = alpha0 + CLmax / CLaEff;
+    if (an.ref.AR < 3) aStall = Math.max(aStall, (22 * Math.PI) / 180);
+    aStall = Math.min(aStall, (30 * Math.PI) / 180);
+    const aStallNeg = alpha0 - (0.8 * CLmax) / CLaEff;
+    const w = (1.3 * Math.PI) / 180;
+    const sig = 1 / (1 + Math.exp(-(aRad - aStall) / w)) + 1 / (1 + Math.exp(-(aStallNeg - aRad) / w));
+    const CLfp = 0.95 * Math.sin(2 * aRad);
+    const CLauto = (1 - sig) * lin.CL + sig * CLfp;
+    const ratio = Math.abs(lin.CL) > 1e-6 ? CLauto / lin.CL : 1;
+    let CDiAuto = lin.CDi * ratio * ratio;
+    const CL = CLauto * r * Math.cos(beta);
+
+    // Parasite (skin friction + form) from the real wetted area
+    const cfTurb = 0.455 / Math.pow(Math.log10(safeRe), 2.58) / Math.pow(1 + 0.144 * mach * mach, 0.65);
+    const FF = 1 + 2 * tc + 100 * Math.pow(tc, 4);
+    const Swet = an.wetArea * mu * mu;
+    const CD0 = 1.05 * cfTurb * FF * (Swet / Sref) + 0.045 * Math.sin(beta) ** 2;
+    let CDi = CDiAuto * r;
+    // Wave drag (Korn + Sears-Haack)
+    const Mdd = 0.87 / cosL - tc / (cosL * cosL) - Math.abs(CL) / (10 * cosL ** 3);
+    const Mcr = Mdd - 0.1077;
+    const korn = (M) => (M > Mcr ? Math.min(0.05, 20 * Math.pow(M - Mcr, 4)) : 0);
+    const volM3 = an.volume * mu ** 3;
+    const lenM = an.length * mu;
+    // Sears-Haack volume wave drag with an empirical E_WD ≈ 1.8 (independent of M above M≈1.2)
+    const supWave = () => Math.min(0.08, (1.8 * 128 * volM3 * volM3) / (Math.PI * lenM ** 4 * Sref));
+    let CDw = 0;
+    if (mach <= 1) CDw = korn(mach);
+    else if (mach >= 1.2) {
+      CDw = supWave();
+      CDi = Math.max(CDi, (CL * CL * Math.sqrt(mach * mach - 1)) / 4);
+    } else {
+      const t = (mach - 1) / 0.2;
+      CDw = korn(1) * (1 - t) + supWave() * t;
+    }
+    CDw = Math.min(CDw, 0.12);
+    const preStall = Math.max(0, Math.abs(aRad) / Math.max(aStall, 0.05) - 0.8);
+    const CDsep = sig * 1.5 * Math.sin(aRad) ** 2 + 0.06 * preStall * preStall;
+    const CD = CD0 + CDi + CDw + CDsep;
+    const CMauto = (1 - sig) * lin.CM + sig * (lin.CM - 0.18 * Math.sin(aRad));
+    const CM = CMauto * ((an.ref.S * an.ref.c * mu ** 3) / (Sref * cRef));
+    return { CL, CD, CD0, CDi, CDw, CDsep, CM, lin, sig, aStall, CLmax, LD: CD > 1e-6 ? CL / CD : 0 };
+  };
+
+  const cur = evalAt(alpha);
+  const liftN = q * Sref * cur.CL;
+  const dragN = q * Sref * cur.CD;
+  const sideForceN = -q * Sref * 0.5 * beta;
+  const parasite = cur.CD0 + cur.CDsep;
+  const pct = (v) => Math.round((v / Math.max(cur.CD, 1e-6)) * 100);
+  const skinFrictionPct = pct(parasite), inducedDragPct = pct(cur.CDi);
+  const waveDragPct = Math.max(0, 100 - skinFrictionPct - inducedDragPct);
+  const xCpFraction = (cur.lin.xCp - an.ref.xLEmac) / an.ref.c;
+  const xNpFraction = (an.ref.xNP - an.ref.xLEmac) / an.ref.c;
+  const staticMargin = (an.ref.xNP - an.ref.xRef) / an.ref.c;
+  const ARref = (an.ref.b * mu) ** 2 / Sref;
+  const oswald = cur.CDi > 1e-7 ? (cur.CL * cur.CL) / (Math.PI * ARref * cur.CDi) : 0;
+
+  const stallSigma = cur.sig;
+  const loadScale = fM * (Math.abs(cur.lin.CL) > 1e-6 ? (cur.CL / r / Math.cos(beta)) / cur.lin.CL : 1);
+
+  const polar = [];
+  for (let a = -6; a <= 24; a += 1) {
+    const e = evalAt((a * Math.PI) / 180);
+    polar.push({ aoa: a, CL: +e.CL.toFixed(4), CD: +e.CD.toFixed(5), LD: +e.LD.toFixed(2), CM: +e.CM.toFixed(4), CDi: +e.CDi.toFixed(5) });
+  }
+
+  // Spanwise loading (normalized by cRef, in display-consistent units)
+  const span = [];
+  const Gsc = cur.lin.G.map((g) => g * (loadScale / fM));
+  const totalG = Gsc.reduce((a2, g) => a2 + g, 0) * an.dz;
+  const halfB = 0.5 * an.ref.b;
+  const G0 = (4 * totalG) / (Math.PI * an.ref.b);
+  for (let k = 0; k < an.Ns; k++) {
+    const zc = 0.5 * (an.zEdges[k] + an.zEdges[k + 1]);
+    const eta = (zc - an.ref.zMid) / halfB;
+    const ell = G0 * Math.sqrt(Math.max(0, 1 - eta * eta));
+    span.push({
+      eta: +eta.toFixed(3),
+      LocalCL: +((2 * Gsc[k]) / an.ref.c).toFixed(4),
+      EllipticalCL: +((2 * ell) / an.ref.c).toFixed(4),
+      LocalCD: +((Gsc[k] * cur.lin.w[k] * (loadScale / fM) * 10) / an.ref.c).toFixed(4)
+    });
+  }
 
   return {
-    temperature,
-    pressure,
-    density,
-    speedOfSound,
-    velocity,
-    dynamicPressure,
-    mu,
-    reynolds,
-    cf,
-    firstLayerHeightM,
-    firstLayerHeightUm,
-    totalBLThicknessMm,
-    CL,
-    CD,
-    LD,
-    CM,
-    cdParasitic,
-    cdInduced,
-    cdWave,
-    cdSeparation,
-    skinFrictionPct,
-    inducedDragPct,
-    waveDragPct,
-    xCpFraction,
-    liftN,
-    dragN,
-    sideForceN,
-    resultantForceN,
-    flowVector,
-    totalCells,
-    meshSpec,
-    solverType,
-    regimeLabel,
-    geom
+    ...base,
+    hasModel: true,
+    CL: cur.CL, CD: cur.CD, LD: cur.LD, CM: cur.CM,
+    cdParasitic: cur.CD0, cdInduced: cur.CDi, cdWave: cur.CDw, cdSeparation: cur.CDsep,
+    skinFrictionPct, inducedDragPct, waveDragPct,
+    liftN, dragN, sideForceN, resultantForceN: Math.hypot(liftN, dragN, sideForceN),
+    xCpFraction, xNpFraction, staticMargin, oswald, fM, stallSigma, loadScale,
+    aStallDeg: (cur.aStall * 180) / Math.PI, CLmax: cur.CLmax * r,
+    stationG: Gsc, stationW: cur.lin.w, xCpBody: cur.lin.xCp,
+    polar, span, ARref,
+    geom: { name: 'Uploaded model', critMach: 0.87 / cosL - tc / (cosL * cosL) - 0.1077 }
   };
+}
+
+// ---------------------------------------------------------------------------
+// 1G. 3D FLOW FIELD (freestream + lumped vortex system + SDF wall tangency)
+//     and RK2 STREAMLINE / TIP-VORTEX TRACING
+// ---------------------------------------------------------------------------
+function buildFlowField(an, aoaDeg, betaDeg, loadScale) {
+  const a = (aoaDeg * Math.PI) / 180, b = (betaDeg * Math.PI) / 180;
+  const Vb = [Math.cos(a) * Math.cos(b), Math.sin(a) * Math.cos(b), Math.sin(b)];
+  const sa = Math.sin(a), ca = Math.cos(a);
+  const hs = [];
+  let gMax = 1e-9;
+  an.runData.forEach((runs, k) => {
+    const st = an.stations[k];
+    runs.forEach((r) => {
+      const g = loadScale * (sa * r.gA + ca * r.gC); // lifting-positive circulation
+      const wsum = sa * r.gA + ca * r.gC;
+      const xb = Math.abs(wsum) > 1e-12 ? (sa * r.xbA + ca * r.xbC) / wsum : r.xs + 0.25 * r.c;
+      const xbC = Math.max(r.xs, Math.min(r.xe, xb));
+      hs.push({ G: -g, ax: xbC, ay: r.yMean, az: st.z0, bz: st.z1, rcB2: (0.18 * r.c) ** 2, c: r.c });
+      gMax = Math.max(gMax, Math.abs(g));
+    });
+  });
+  const list = hs.filter((h) => Math.abs(h.G) > 0.01 * gMax);
+  const rcT2 = (0.55 * an.dz) ** 2;
+  const packed = new Float64Array(list.length * 6);
+  list.forEach((h, i) => { packed.set([h.G, h.ax, h.ay, h.az, h.bz, h.rcB2], i * 6); });
+  return { Vb, hs: packed, nHs: list.length, rcT2, grid: an.grid, sa, ca, loadScale };
+}
+
+function fieldVelocity(F, px, py, pz, out, withWall = true) {
+  out[0] = F.Vb[0]; out[1] = F.Vb[1]; out[2] = F.Vb[2];
+  const ux = F.Vb[0], uy = F.Vb[1], uz = F.Vb[2];
+  const H = F.hs;
+  for (let i = 0; i < F.nHs; i++) {
+    const o = i * 6;
+    horseshoeInduced(px, py, pz, H[o + 1], H[o + 2], H[o + 3], H[o + 1], H[o + 2], H[o + 4], ux, uy, uz, H[o + 5], F.rcT2, out, H[o]);
+  }
+  if (!withWall) return 1e3;
+  const g = F.grid;
+  const d = sampleSDF(g, px, py, pz);
+  const band = 3.5 * g.h;
+  if (d < band) {
+    const e = 0.75 * g.h;
+    const gx = sampleSDF(g, px + e, py, pz) - sampleSDF(g, px - e, py, pz);
+    const gy = sampleSDF(g, px, py + e, pz) - sampleSDF(g, px, py - e, pz);
+    const gz = sampleSDF(g, px, py, pz + e) - sampleSDF(g, px, py, pz - e);
+    const gl = Math.hypot(gx, gy, gz);
+    if (gl > 1e-9) {
+      const nx = gx / gl, ny = gy / gl, nz = gz / gl;
+      const wgt = Math.min(1, Math.max(0, (band - d) / (band - 0.5 * g.h)));
+      const vn = out[0] * nx + out[1] * ny + out[2] * nz;
+      if (vn < 0) { out[0] -= wgt * vn * nx; out[1] -= wgt * vn * ny; out[2] -= wgt * vn * nz; }
+      if (d < 0.6 * g.h) {
+        const push = (0.6 * g.h - d) * 4;
+        out[0] += push * nx; out[1] += push * ny; out[2] += push * nz;
+      }
+    }
+  }
+  return d;
+}
+
+function traceLine(F, seed, dir, ds, xStop, maxSteps, withWall) {
+  const pts = [seed[0], seed[1], seed[2]];
+  const v = [0, 0, 0], v2 = [0, 0, 0];
+  let x = seed[0], y = seed[1], z = seed[2];
+  const sp0 = fieldVelocity(F, x, y, z, v, withWall);
+  const speeds = [Math.hypot(v[0], v[1], v[2])];
+  void sp0;
+  for (let s = 0; s < maxSteps; s++) {
+    const d1 = fieldVelocity(F, x, y, z, v, withWall);
+    let m = Math.hypot(v[0], v[1], v[2]) || 1;
+    const h = (d1 < 4 * F.grid.h ? 0.5 : 1) * ds * dir;
+    const mx = x + 0.5 * h * v[0] / m, my = y + 0.5 * h * v[1] / m, mz = z + 0.5 * h * v[2] / m;
+    fieldVelocity(F, mx, my, mz, v2, withWall);
+    m = Math.hypot(v2[0], v2[1], v2[2]) || 1;
+    x += h * v2[0] / m; y += h * v2[1] / m; z += h * v2[2] / m;
+    if (!Number.isFinite(x)) break;
+    if (withWall && sampleSDF(F.grid, x, y, z) < -1.5 * F.grid.h) break;
+    pts.push(x, y, z);
+    speeds.push(m);
+    if (dir > 0 ? x > xStop : x < xStop) break;
+  }
+  return { pts, speeds };
+}
+
+function traceStreamlines(an, F, density = 1) {
+  const bb = an.bbox;
+  const L = Math.max(...bb.size);
+  const ds = L / 115;
+  const xUp = bb.min[0] - Math.max(0.55 * an.length, 0.3 * an.ref.b);
+  const xDn = bb.max[0] + Math.max(1.1 * an.length, 0.7 * an.ref.b);
+  const lines = [];
+  const halfB = 0.5 * an.ref.b;
+  const nStations = Math.round(26 * density);
+  for (let i = 0; i < nStations; i++) {
+    const eta = -0.97 + (1.94 * i) / (nStations - 1);
+    const z = an.ref.zMid + eta * halfB;
+    const k = Math.max(0, Math.min(an.Ns - 1, Math.floor((z - an.zEdges[0]) / an.dz)));
+    const st = an.stations[k];
+    if (!st.runs.length) continue;
+    const run = st.runs.reduce((p, q) => (q.xs < p.xs ? q : p));
+    const c = Math.max(run.c, 0.05 * an.length);
+    const yLE = st.yc[Math.max(0, run.ixs)];
+    const offsets = [0.42, 0.16, 0.05, -0.05, -0.2];
+    offsets.forEach((o) => {
+      const seed = [run.xs - 0.04 * c, yLE + o * c + (o > 0 ? 0.5 : -0.5) * run.tmax, z];
+      const fwd = traceLine(F, seed, 1, ds, xDn, 420, true);
+      const bwd = traceLine(F, seed, -1, ds, xUp, 260, true);
+      const pts = [], spd = [];
+      for (let j = bwd.speeds.length - 1; j >= 1; j--) { pts.push(bwd.pts[j * 3], bwd.pts[j * 3 + 1], bwd.pts[j * 3 + 2]); spd.push(bwd.speeds[j]); }
+      for (let j = 0; j < fwd.speeds.length; j++) { pts.push(fwd.pts[j * 3], fwd.pts[j * 3 + 1], fwd.pts[j * 3 + 2]); spd.push(fwd.speeds[j]); }
+      lines.push({ pts, spd, kind: 0 });
+    });
+  }
+  // Outboard rake (flow wrapping around the tips)
+  for (const side of [-1, 1]) {
+    for (const yo of [-0.08, 0.0, 0.08]) {
+      const z = an.ref.zMid + side * halfB * 1.06;
+      const seed = [bb.min[0] - 0.1 * an.length, yo * L * 0.25, z];
+      const fwd = traceLine(F, seed, 1, ds, xDn, 520, true);
+      lines.push({ pts: fwd.pts, spd: fwd.speeds, kind: 0 });
+    }
+  }
+  return packLines(lines, ds);
+}
+
+// Rolled-up wake: each half-wing's trailing vorticity concentrated into one tip vortex
+function traceTipVortices(an, F) {
+  const lines = [];
+  const L = Math.max(...an.bbox.size);
+  const ds = L / 170;
+  const xDn = an.bbox.max[0] + Math.max(1.7 * an.length, 1.0 * an.ref.b);
+  const halfB = 0.5 * an.ref.b;
+  // root circulation (lifting-positive) and tip location from the outboard stations
+  let G0 = 0;
+  an.runData.forEach((runs) => {
+    let g = 0;
+    runs.forEach((r) => { g += F.loadScale * (F.sa * r.gA + F.ca * r.gC); });
+    if (Math.abs(g) > Math.abs(G0)) G0 = g;
+  });
+  if (Math.abs(G0) < 1e-6) return packLines([], ds);
+  const kTip = Math.max(0, Math.min(an.Ns - 1, Math.round(0.92 * (an.Ns - 1))));
+  const stTip = an.stations[kTip];
+  const tipRun = stTip.runs.length ? stTip.runs.reduce((p, q) => (q.c > p.c ? q : p)) : { xe: an.bbox.max[0], yMean: 0, c: 0.1 * an.length };
+  const zv = 0.9 * halfB;
+  const rc = 0.02 * an.ref.b;
+  const x0 = tipRun.xe, y0 = tipRun.yMean;
+  const hs = new Float64Array([-G0, x0, y0, an.ref.zMid - zv, an.ref.zMid + zv, (0.3 * tipRun.c) ** 2]);
+  const VF = { Vb: F.Vb, hs, nHs: 1, rcT2: rc * rc, grid: an.grid };
+  for (const side of [-1, 1]) {
+    const zc = an.ref.zMid + side * zv;
+    for (const rr of [0.4, 0.75, 1.15, 1.7]) {
+      for (let j = 0; j < 5; j++) {
+        const th = (j / 5) * Math.PI * 2 + rr * 1.7;
+        const seed = [x0 - 0.15 * tipRun.c, y0 + Math.sin(th) * rr * rc, zc + Math.cos(th) * rr * rc];
+        const fwd = traceLine(VF, seed, 1, ds, xDn, 600, false);
+        lines.push({ pts: fwd.pts, spd: fwd.speeds, kind: 1 });
+      }
+    }
+  }
+  return packLines(lines, ds);
+}
+
+function packLines(lines, ds) {
+  let nSeg = 0;
+  lines.forEach((l) => { nSeg += Math.max(0, l.spd.length - 1); });
+  const position = new Float32Array(nSeg * 6);
+  const speed = new Float32Array(nSeg * 2);
+  const time = new Float32Array(nSeg * 2);
+  const seed = new Float32Array(nSeg * 2);
+  let o = 0;
+  lines.forEach((l, li) => {
+    let t = 0;
+    const rnd = ((li * 9301 + 49297) % 233280) / 233280;
+    for (let j = 0; j < l.spd.length - 1; j++) {
+      const t1 = t + ds / Math.max(0.2, l.spd[j]);
+      position.set([l.pts[j * 3], l.pts[j * 3 + 1], l.pts[j * 3 + 2], l.pts[j * 3 + 3], l.pts[j * 3 + 4], l.pts[j * 3 + 5]], o * 6);
+      speed[o * 2] = l.spd[j]; speed[o * 2 + 1] = l.spd[j + 1];
+      time[o * 2] = t; time[o * 2 + 1] = t1;
+      seed[o * 2] = rnd; seed[o * 2 + 1] = rnd;
+      t = t1;
+      o++;
+    }
+  });
+  return { position, speed, time, seed, lineCount: lines.length, segCount: nSeg };
+}
+
+// ---------------------------------------------------------------------------
+// 1H. SURFACE LOADING TEXTURE (ΔCp thin-airfoil fit to VLM sectional cl)
+// ---------------------------------------------------------------------------
+function buildLoadTexture(an, res = 256) {
+  const bb = an.bbox;
+  const x0 = bb.min[0], x1 = bb.max[0], z0 = an.zEdges[0], z1 = an.zEdges[an.Ns];
+  const data = new Uint8Array(res * res * 4);
+  const vals = new Float32Array(res * res * 2);
+  let maxA = 1e-6, maxC = 1e-6;
+  for (let j = 0; j < res; j++) {
+    const z = z0 + ((j + 0.5) / res) * (z1 - z0);
+    const k = Math.max(0, Math.min(an.Ns - 1, Math.floor((z - z0) / an.dz)));
+    const runs = an.runData[k];
+    for (let i = 0; i < res; i++) {
+      const x = x0 + ((i + 0.5) / res) * (x1 - x0);
+      const idx = j * res + i;
+      let xc = -1, wl = 0, dA = 0, dC = 0;
+      for (const r of runs) {
+        if (x >= r.xs && x <= r.xe) {
+          xc = (x - r.xs) / r.c;
+          const xx = Math.max(0.02, Math.min(0.995, xc));
+          // thick, fuselage-like runs carry less of the thin-airfoil loading pattern
+          const wLift = Math.max(0.2, Math.min(1, (0.32 - r.tc) / 0.14, (0.06 - r.tmax / an.ref.b) / 0.03));
+          wl = wLift;
+          dA = wLift * ((2 * r.clA) / Math.PI) * Math.sqrt((1 - xx) / xx);
+          dC = wLift * ((8 * r.clC) / Math.PI) * Math.sqrt(xx * (1 - xx));
+          break;
+        }
+      }
+      vals[idx * 2] = dA; vals[idx * 2 + 1] = dC;
+      maxA = Math.max(maxA, Math.abs(dA)); maxC = Math.max(maxC, Math.abs(dC));
+      // B = local x/c (body-relative where no lifting run exists), A = "liftingness" (0 = none)
+      const xcOut = xc < 0 || wl < 0.45 ? (x - x0) / (x1 - x0) : xc; // fuselage-like: measure from the nose
+      data[idx * 4 + 2] = Math.round(Math.max(0, Math.min(1, xcOut)) * 255);
+      data[idx * 4 + 3] = Math.round(wl * 255);
+    }
+  }
+  // separable box blur (2 passes) removes station-to-station steps
+  const tmpB = new Float32Array(vals.length);
+  const R = 2;
+  for (let pass = 0; pass < 2; pass++) {
+    for (let j = 0; j < res; j++) for (let i = 0; i < res; i++) for (let ch = 0; ch < 2; ch++) {
+      let sum = 0, n = 0;
+      for (let d = -R; d <= R; d++) { const ii = i + d; if (ii >= 0 && ii < res) { sum += vals[(j * res + ii) * 2 + ch]; n++; } }
+      tmpB[(j * res + i) * 2 + ch] = sum / n;
+    }
+    for (let j = 0; j < res; j++) for (let i = 0; i < res; i++) for (let ch = 0; ch < 2; ch++) {
+      let sum = 0, n = 0;
+      for (let d = -R; d <= R; d++) { const jj = j + d; if (jj >= 0 && jj < res) { sum += tmpB[(jj * res + i) * 2 + ch]; n++; } }
+      vals[(j * res + i) * 2 + ch] = sum / n;
+    }
+  }
+  maxA = 1e-6; maxC = 1e-6;
+  for (let i = 0; i < res * res; i++) { maxA = Math.max(maxA, Math.abs(vals[i * 2])); maxC = Math.max(maxC, Math.abs(vals[i * 2 + 1])); }
+  for (let i = 0; i < res * res; i++) {
+    data[i * 4] = Math.round((vals[i * 2] / maxA) * 127.5 + 127.5);
+    data[i * 4 + 1] = Math.round((vals[i * 2 + 1] / maxC) * 127.5 + 127.5);
+  }
+  return { data, res, box: [x0, z0, 1 / (x1 - x0), 1 / (z1 - z0)], scaleA: maxA, scaleC: maxC };
+}
+
+// Turbo colormap (Google AI, polynomial approximation)
+function turboColor(x) {
+  const t = Math.max(0, Math.min(1, x));
+  const t2 = t * t, t3 = t2 * t, t4 = t3 * t, t5 = t4 * t;
+  return [
+    Math.max(0, Math.min(1, 0.13572138 + 4.6153926 * t - 42.66032258 * t2 + 132.13108234 * t3 - 152.94239396 * t4 + 59.28637943 * t5)),
+    Math.max(0, Math.min(1, 0.09140261 + 2.19418839 * t + 4.84296658 * t2 - 14.18503333 * t3 + 4.27729857 * t4 + 2.82956604 * t5)),
+    Math.max(0, Math.min(1, 0.1066733 + 12.64194608 * t - 60.58204836 * t2 + 110.36276771 * t3 - 89.90310912 * t4 + 27.34824973 * t5))
+  ];
 }
 
 // ============================================================================
 // 2. PYFLUENT + MODEL CONTEXT PROTOCOL (MCP) PYTHON SERVER CODE GENERATOR
 // ============================================================================
-function generatePyFluentMCPCode(state, aero) {
+function generatePyFluentMCPCode(state, aero, cadInfo) {
   const isCompressible = state.mach >= 0.3;
+  const a = (state.aoa * Math.PI) / 180;
+  const b = (state.sideslip * Math.PI) / 180;
+  // Body frame used by the viewer: x = aft (freestream), y = up, z = span.
+  // cadInfo.R maps CAD axes → body axes, so CAD-frame vectors = Rᵀ · body vectors.
+  const R = cadInfo?.R || [[1, 0, 0], [0, 0, 1], [0, 1, 0]];
+  const toCad = (v) => [0, 1, 2].map((j) => R[0][j] * v[0] + R[1][j] * v[1] + R[2][j] * v[2]);
+  const fmt = (v) => `[${v.map((x) => (Math.abs(x) < 5e-5 ? 0 : x).toFixed(4)).join(', ')}]`;
+  const flowCad = toCad([Math.cos(a) * Math.cos(b), Math.sin(a) * Math.cos(b), Math.sin(b)]);
+  const liftCad = toCad([-Math.sin(a), Math.cos(a), 0]);
+  const pitchAxisCad = toCad([0, 0, 1]);
+  const unit = cadInfo?.unit || 'm';
+  const fluentUnit = { m: 'm', cm: 'cm', mm: 'mm', in: 'in', ft: 'ft' }[unit] || 'm';
+  const est = aero.hasModel
+    ? `
+        # AeroFlow quick estimate (vortex lattice + empirical drag) for comparison:
+        "estimate_CL": ${aero.CL.toFixed(4)},
+        "estimate_CD": ${aero.CD.toFixed(5)},
+        "estimate_L_over_D": ${aero.LD.toFixed(2)},`
+    : '';
   return `#!/usr/bin/env python3
 """
 AeroFlow MCP Server — Automated Headless Ansys Fluent External Aerodynamics
 Generated by AeroFlow MCP Studio | Protocol: JSON-RPC 2.0 (FastMCP)
-Target Geometry: ${aero.geom.name} (${state.cadFileName})
+Geometry file : ${state.cadFileName}  (length unit: ${fluentUnit})
+
+Flow / lift directions below are expressed in YOUR CAD file's axes
+(AeroFlow auto-detected the nose/up/span axes of the uploaded mesh).
+External aero needs a fluid domain: add an enclosure (e.g. a box or
+sphere ~20 spans across) around the aircraft in your CAD tool or with
+the Fluent Meshing "Create External Flow Boundaries" task, and name the
+aircraft wall zone "aircraft" and the outer boundary "farfield".
 """
 
 import math
 from mcp.server.fastmcp import FastMCP
 import ansys.fluent.core as pyfluent
 
-# Initialize Model Context Protocol (MCP) Server for Ansys CFD
 mcp = FastMCP("AeroFlow-Ansys-CFD")
 
 @mcp.tool()
@@ -351,62 +1337,44 @@ def run_automated_external_aero_cfd(
     aoa_deg: float = ${state.aoa},
     sideslip_deg: float = ${state.sideslip},
     altitude_m: float = ${state.altitude},
-    ref_chord_m: float = ${state.chord},
-    ref_area_m2: float = ${state.refArea},
+    ref_chord_m: float = ${aero.cRef.toFixed(4)},
+    ref_area_m2: float = ${aero.Sref.toFixed(4)},
     target_y_plus: float = ${state.targetYPlus},
     prism_layers: int = ${state.prismLayers},
     turbulence_model: str = "${state.turbulence}",
+    iterations: int = ${state.iterations},
     cpu_cores: int = 8
 ) -> dict:
-    """
-    Launches Ansys Fluent in headless mode, generates a Poly-Hexcore mesh with
-    automatic y+ boundary-layer sizing, and solves external aerodynamics.
-    """
-    # 1. Pre-computed ISA Atmosphere & Schlichting y+ First-Layer Height
+    """Mesh (Poly-Hexcore + y+ prism layers) and solve external aerodynamics headlessly."""
+    # 1. ISA freestream & first-layer height (Schlichting flat-plate estimate)
     rho_inf = ${aero.density.toFixed(5)}      # kg/m^3 at h = ${state.altitude} m
-    p_inf   = ${aero.pressure.toFixed(1)}     # Pa
+    p_inf   = ${aero.pressure.toFixed(1)}     # Pa (static)
     T_inf   = ${aero.temperature.toFixed(2)}  # K
-    mu_inf  = ${aero.mu.toExponential(4)}     # Pa*s (Sutherland's Law)
-    U_inf   = ${aero.velocity.toFixed(2)}     # m/s (Re_c = ${aero.reynolds.toExponential(2)})
-    delta_y1_m = ${aero.firstLayerHeightM.toExponential(4)}  # ${aero.firstLayerHeightUm.toFixed(2)} microns for y+ = ${state.targetYPlus}
+    mu_inf  = ${aero.mu.toExponential(4)}     # Pa*s (Sutherland)
+    U_inf   = ${aero.velocity.toFixed(2)}     # m/s  (Re_c = ${aero.reynolds.toExponential(2)})
+    delta_y1_m = ${aero.firstLayerHeightM.toExponential(4)}  # ${aero.firstLayerHeightUm.toFixed(2)} um for y+ = ${state.targetYPlus}
 
-    # 2. Launch Ansys Fluent in Watertight Geometry Meshing Mode
-    meshing = pyfluent.launch_fluent(
-        mode="meshing",
-        precision="double",
-        processor_count=cpu_cores,
-        ui_mode="no_gui"
-    )
+    # 2. Watertight-geometry meshing workflow
+    meshing = pyfluent.launch_fluent(mode="meshing", precision="double",
+                                     processor_count=cpu_cores, ui_mode="no_gui")
     wtm = meshing.workflow
     wtm.InitializeWorkflow(WorkflowType="Watertight Geometry")
 
-    # Step 2A: Import CAD & Add Wake Body of Influence (BOI)
-    wtm.TaskObject["Import Geometry"].Arguments = {
-        "FileName": cad_file_path,
-        "LengthUnit": "m"
-    }
+    wtm.TaskObject["Import Geometry"].Arguments = {"FileName": cad_file_path, "LengthUnit": "${fluentUnit}"}
     wtm.TaskObject["Import Geometry"].Execute()
 
     wtm.TaskObject["Add Local Sizing"].Arguments = {
-        "AddChild": "yes",
-        "BOIControlName": "wake_refinement_boi",
-        "BOIExecution": "Body Of Influence",
-        "BOISize": ${(aero.meshSpec.surfMax * 0.5).toFixed(4)}
+        "AddChild": "yes", "BOIControlName": "wake_refinement_boi",
+        "BOIExecution": "Body Of Influence", "BOISize": ${(aero.meshSpec.surfMax * 0.5).toFixed(4)}
     }
     wtm.TaskObject["Add Local Sizing"].Execute()
 
-    # Step 2B: Curvature-Based Surface Mesh
     wtm.TaskObject["Generate the Surface Mesh"].Arguments = {
-        "CFDSurfaceMeshControls": {
-            "MaxSize": ${aero.meshSpec.surfMax},
-            "MinSize": ${aero.meshSpec.surfMin},
-            "ScopeProximityTo": "faces-and-edges",
-            "CurvatureNormalAngle": 12.0
-        }
+        "CFDSurfaceMeshControls": {"MaxSize": ${aero.meshSpec.surfMax}, "MinSize": ${aero.meshSpec.surfMin},
+                                   "ScopeProximityTo": "faces-and-edges", "CurvatureNormalAngle": 12.0}
     }
     wtm.TaskObject["Generate the Surface Mesh"].Execute()
 
-    # Step 2C: Fluid Region & Automated y+ Smooth-Transition Prism Inflation
     wtm.TaskObject["Describe Geometry"].Arguments = {
         "SetupType": "The geometry consists of only fluid regions with no voids"
     }
@@ -416,21 +1384,20 @@ def run_automated_external_aero_cfd(
 
     wtm.TaskObject["Add Boundary Layers"].Arguments = {
         "LocalPrismPreferences": {"Continuous": "Smooth Transition"},
-        "NumberOfLayers": prism_layers,
-        "TransitionRatio": 0.272,
-        "FirstHeight": delta_y1_m
+        "NumberOfLayers": prism_layers, "TransitionRatio": 0.272, "FirstHeight": delta_y1_m
     }
     wtm.TaskObject["Add Boundary Layers"].Execute()
 
-    # Step 2D: Poly-Hexcore Volume Mesh (~${(aero.totalCells / 1e6).toFixed(2)}M cells)
+    # ~${(aero.totalCells / 1e6).toFixed(2)}M cells expected
     wtm.TaskObject["Generate the Volume Mesh"].Arguments = {
         "VolumeFill": "poly-hexcore",
         "VolumeFillControls": {"HexMaxCellLength": ${(aero.meshSpec.surfMax * 4).toFixed(3)}}
     }
     wtm.TaskObject["Generate the Volume Mesh"].Execute()
 
-    # 3. Switch to Fluent Solver Mode & Configure Physics
+    # 3. Physics
     solver = meshing.switch_to_solver()
+    solver.tui.define.operating_conditions.operating_pressure("0")   # far-field gauge = absolute
     ${
       isCompressible
         ? `solver.setup.models.energy.enabled = True
@@ -440,52 +1407,52 @@ def run_automated_external_aero_cfd(
     solver.setup.materials.fluid["air"].viscosity.value = mu_inf`
     }
 
-    # Turbulence Closure: ${state.turbulence.toUpperCase()}
     viscous = solver.setup.models.viscous
     ${
       state.turbulence === 'spalart-allmaras'
         ? `viscous.model = "spalart-allmaras"`
+        : state.turbulence === 'k-epsilon-realizable'
+        ? `viscous.model = "k-epsilon"
+    viscous.k_epsilon_model = "realizable"`
         : `viscous.model = "k-omega"
     viscous.k_omega_model = "sst"`
     }
 
-    # 4. Freestream Flow Vector from AoA (alpha) & Sideslip (beta)
-    alpha_r = math.radians(aoa_deg)
-    beta_r  = math.radians(sideslip_deg)
-    flow_dir = [
-        math.cos(alpha_r) * math.cos(beta_r),  # X: ${aero.flowVector[0]}
-        math.sin(beta_r),                      # Y: ${aero.flowVector[1]}
-        math.sin(alpha_r) * math.cos(beta_r)   # Z: ${aero.flowVector[2]}
-    ]
+    # 4. Freestream direction & lift direction in CAD axes (AoA ${state.aoa}°, beta ${state.sideslip}°)
+    flow_dir = ${fmt(flowCad)}
+    lift_dir = ${fmt(liftCad)}
+    pitch_axis = ${fmt(pitchAxisCad)}
 
     farfield = solver.setup.boundary_conditions.pressure_far_field["farfield"]
     farfield.gauge_pressure = p_inf
     farfield.mach_number = mach
-    farfield.temperature = T_inf
-    farfield.direction_specification_method = "Direction Vector"
+    farfield.t = T_inf
     farfield.flow_direction = flow_dir
 
-    # 5. Reference Values & Force Report Definitions
+    # 5. Reference values & force reports (drag ∥ freestream, lift ⟂ freestream)
     ref = solver.setup.reference_values
-    ref.area = ref_area_m2
-    ref.length = ref_chord_m
-    ref.velocity = U_inf
-    ref.density = rho_inf
-    ref.viscosity = mu_inf
+    ref.area, ref.length = ref_area_m2, ref_chord_m
+    ref.velocity, ref.density, ref.viscosity = U_inf, rho_inf, mu_inf
+    ref.pressure, ref.temperature = p_inf, T_inf
 
-    # 6. Hybrid Initialization & Pseudo-Transient Coupled Iteration
+    rd = solver.solution.report_definitions
+    rd.drag["cd"] = {"zones": ["aircraft"], "force_vector": flow_dir}
+    rd.lift["cl"] = {"zones": ["aircraft"], "force_vector": lift_dir}
+    rd.moment["cm"] = {"zones": ["aircraft"], "mom_axis": pitch_axis}   # set mom_center to your CG
+
+    # 6. Solve
     solver.solution.initialization.hybrid_initialize()
-    solver.solution.run_calculation.iterate(iter_count=${state.iterations})
+    solver.solution.run_calculation.iterate(iter_count=iterations)
 
+    cl = solver.solution.report_definitions.compute(report_defs=["cl"])
+    cd = solver.solution.report_definitions.compute(report_defs=["cd"])
     return {
-        "status": "CONVERGED",
+        "status": "COMPLETED",
         "solver": "${aero.solverType}",
-        "mesh_cells": ${aero.totalCells},
+        "mesh_cells_estimate": ${aero.totalCells},
         "first_layer_um": ${aero.firstLayerHeightUm.toFixed(2)},
-        "CL": ${aero.CL.toFixed(4)},
-        "CD": ${aero.CD.toFixed(5)},
-        "L_over_D": ${aero.LD.toFixed(2)},
-        "CM_pitch": ${aero.CM.toFixed(4)}
+        "fluent_cl": cl,
+        "fluent_cd": cd,${est}
     }
 
 if __name__ == "__main__":
@@ -494,371 +1461,39 @@ if __name__ == "__main__":
 }
 
 // ============================================================================
-// 2B. CLIENT-SIDE 3D CAD / MESH PARSERS (.STL, .OBJ, .PLY, .STEP/.IGES)
-// ============================================================================
-function parseBinaryOrAsciiSTL(arrayBuffer) {
-  const dataView = new DataView(arrayBuffer);
-  if (arrayBuffer.byteLength >= 84) {
-    const numTriangles = dataView.getUint32(80, true);
-    const expectedByteLength = 84 + numTriangles * 50;
-    if (numTriangles > 0 && Math.abs(expectedByteLength - arrayBuffer.byteLength) <= 1024) {
-      // Stride-sample ultra-dense meshes (>120k tris) so interactive WebGL runs at 60 FPS
-      const MAX_PREVIEW_TRIS = 120000;
-      const stride = numTriangles > MAX_PREVIEW_TRIS ? Math.ceil(numTriangles / MAX_PREVIEW_TRIS) : 1;
-      const sampledTris = Math.floor(numTriangles / stride);
-
-      const positions = new Float32Array(sampledTris * 9);
-      let offset = 84;
-      let outIdx = 0;
-
-      for (let i = 0; i < sampledTris; i++) {
-        const bytePos = offset + i * stride * 50;
-        if (bytePos + 48 > arrayBuffer.byteLength) break;
-        for (let v = 0; v < 3; v++) {
-          const vOffset = bytePos + 12 + v * 12;
-          positions[outIdx++] = dataView.getFloat32(vOffset, true);
-          positions[outIdx++] = dataView.getFloat32(vOffset + 4, true);
-          positions[outIdx++] = dataView.getFloat32(vOffset + 8, true);
-        }
-      }
-      const geom = new THREE.BufferGeometry();
-      geom.setAttribute('position', new THREE.BufferAttribute(positions.subarray(0, outIdx), 3));
-      geom.computeVertexNormals();
-      return {
-        geom,
-        format: 'Binary STL',
-        rawTriangles: numTriangles,
-        rawVertices: numTriangles * 3
-      };
-    }
-  }
-
-  const text = new TextDecoder('utf-8').decode(arrayBuffer);
-  const verts = [];
-  const vertexRegex = /vertex\s+([+-]?\d*\.?\d+(?:[eE][+-]?\d+)?)\s+([+-]?\d*\.?\d+(?:[eE][+-]?\d+)?)\s+([+-]?\d*\.?\d+(?:[eE][+-]?\d+)?)/gi;
-  let match;
-  while ((match = vertexRegex.exec(text)) !== null) {
-    verts.push(parseFloat(match[1]), parseFloat(match[2]), parseFloat(match[3]));
-  }
-  if (verts.length >= 9) {
-    const geom = new THREE.BufferGeometry();
-    geom.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
-    geom.computeVertexNormals();
-    return { geom, format: 'ASCII STL' };
-  }
-  return null;
-}
-
-function parseWavefrontOBJ(text) {
-  const rawVertices = [];
-  const outPositions = [];
-  const lines = text.split(/\r?\n/);
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (line.startsWith('v ')) {
-      const parts = line.split(/\s+/);
-      if (parts.length >= 4) {
-        rawVertices.push([parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3])]);
-      }
-    } else if (line.startsWith('f ')) {
-      const parts = line.slice(2).trim().split(/\s+/);
-      const faceIndices = parts.map((p) => {
-        const idx = parseInt(p.split('/')[0], 10);
-        return idx < 0 ? rawVertices.length + idx : idx - 1;
-      });
-      for (let k = 1; k < faceIndices.length - 1; k++) {
-        const v0 = rawVertices[faceIndices[0]];
-        const v1 = rawVertices[faceIndices[k]];
-        const v2 = rawVertices[faceIndices[k + 1]];
-        if (v0 && v1 && v2) {
-          outPositions.push(v0[0], v0[1], v0[2], v1[0], v1[1], v1[2], v2[0], v2[1], v2[2]);
-        }
-      }
-    }
-  }
-  if (outPositions.length >= 9) {
-    const geom = new THREE.BufferGeometry();
-    geom.setAttribute('position', new THREE.Float32BufferAttribute(outPositions, 3));
-    geom.computeVertexNormals();
-    return { geom, format: 'Wavefront OBJ' };
-  }
-  return null;
-}
-
-function parseAsciiPLY(text) {
-  const lines = text.split(/\r?\n/);
-  let numVerts = 0;
-  let numFaces = 0;
-  let headerEnd = 0;
-
-  for (let i = 0; i < lines.length; i++) {
-    const l = lines[i].trim();
-    if (l.startsWith('element vertex')) numVerts = parseInt(l.split(/\s+/)[2], 10) || 0;
-    if (l.startsWith('element face')) numFaces = parseInt(l.split(/\s+/)[2], 10) || 0;
-    if (l === 'end_header') {
-      headerEnd = i + 1;
-      break;
-    }
-  }
-  if (numVerts > 0 && headerEnd > 0) {
-    const verts = [];
-    const positions = [];
-    for (let i = 0; i < numVerts && headerEnd + i < lines.length; i++) {
-      const parts = lines[headerEnd + i].trim().split(/\s+/);
-      if (parts.length >= 3) {
-        verts.push([parseFloat(parts[0]), parseFloat(parts[1]), parseFloat(parts[2])]);
-      }
-    }
-    const faceStart = headerEnd + numVerts;
-    for (let i = 0; i < numFaces && faceStart + i < lines.length; i++) {
-      const parts = lines[faceStart + i].trim().split(/\s+/).map((n) => parseInt(n, 10));
-      const count = parts[0];
-      for (let k = 1; k < count - 1; k++) {
-        const v0 = verts[parts[1]];
-        const v1 = verts[parts[1 + k]];
-        const v2 = verts[parts[2 + k]];
-        if (v0 && v1 && v2) {
-          positions.push(v0[0], v0[1], v0[2], v1[0], v1[1], v1[2], v2[0], v2[1], v2[2]);
-        }
-      }
-    }
-    if (positions.length >= 9) {
-      const geom = new THREE.BufferGeometry();
-      geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-      geom.computeVertexNormals();
-      return { geom, format: 'Stanford PLY' };
-    }
-  }
-  return null;
-}
-
-function parseStepOrIgesIsoSurface(text, fileName) {
-  const pts = [];
-  const cartRegex = /CARTESIAN_POINT\s*\(\s*'[^']*'\s*,\s*\(\s*([+-]?\d*\.?\d+(?:[eE][+-]?\d+)?)\s*,\s*([+-]?\d*\.?\d+(?:[eE][+-]?\d+)?)\s*,\s*([+-]?\d*\.?\d+(?:[eE][+-]?\d+)?)\s*\)/gi;
-  let m;
-  while ((m = cartRegex.exec(text)) !== null) {
-    const x = parseFloat(m[1]);
-    const y = parseFloat(m[2]);
-    const z = parseFloat(m[3]);
-    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
-      pts.push([x, y, z]);
-    }
-  }
-
-  let spanRatio = 1.15;
-  let lengthRatio = 1.0;
-  let thicknessRatio = 0.22;
-  if (pts.length >= 12) {
-    let minX = Infinity, maxX = -Infinity;
-    let minY = Infinity, maxY = -Infinity;
-    let minZ = Infinity, maxZ = -Infinity;
-    for (let i = 0; i < pts.length; i++) {
-      const [x, y, z] = pts[i];
-      if (x < minX) minX = x; if (x > maxX) maxX = x;
-      if (y < minY) minY = y; if (y > maxY) maxY = y;
-      if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
-    }
-    const dims = [Math.max(1e-3, maxX - minX), Math.max(1e-3, maxY - minY), Math.max(1e-3, maxZ - minZ)].sort((a, b) => b - a);
-    spanRatio = Math.min(1.6, Math.max(0.7, dims[0] / dims[1]));
-    lengthRatio = 1.0;
-    thicknessRatio = Math.min(0.45, Math.max(0.12, dims[2] / dims[0]));
-  } else {
-    let hash = 0;
-    for (let i = 0; i < fileName.length; i++) hash = (hash * 31 + fileName.charCodeAt(i)) & 0xffff;
-    spanRatio = 0.85 + (hash % 60) / 100;
-  }
-
-  const nSpan = 44;
-  const nChord = 28;
-  const positions = [];
-  const halfSpan = 2.6 * spanRatio;
-  const rootChord = 3.2 * lengthRatio;
-
-  const gridTop = [];
-  const gridBot = [];
-  for (let i = 0; i <= nSpan; i++) {
-    const s = -1 + (2 * i) / nSpan;
-    const absS = Math.abs(s);
-    const z = s * halfSpan;
-    const localChord = rootChord * (1 - 0.72 * Math.pow(absS, 0.85));
-    const xLe = -1.6 + absS * 1.45;
-    const dihedralY = absS * 0.14;
-
-    const rowTop = [];
-    const rowBot = [];
-    for (let j = 0; j <= nChord; j++) {
-      const c = j / nChord;
-      const x = xLe + c * localChord;
-      const nacaT =
-        5 *
-        thicknessRatio *
-        localChord *
-        (0.2969 * Math.sqrt(Math.max(c, 0.0001)) - 0.126 * c - 0.3516 * c * c + 0.2843 * c * c * c - 0.1036 * c * c * c * c);
-      const fuseBump = Math.exp(-s * s * 18) * Math.sin(c * Math.PI) * 0.38;
-      const camber = 0.04 * localChord * Math.sin(c * Math.PI);
-      rowTop.push([x, dihedralY + camber + nacaT + fuseBump, z]);
-      rowBot.push([x, dihedralY + camber - nacaT - fuseBump * 0.45, z]);
-    }
-    gridTop.push(rowTop);
-    gridBot.push(rowBot);
-  }
-
-  for (let i = 0; i < nSpan; i++) {
-    for (let j = 0; j < nChord; j++) {
-      const t00 = gridTop[i][j], t10 = gridTop[i + 1][j], t01 = gridTop[i][j + 1], t11 = gridTop[i + 1][j + 1];
-      positions.push(...t00, ...t01, ...t10, ...t10, ...t01, ...t11);
-      const b00 = gridBot[i][j], b10 = gridBot[i + 1][j], b01 = gridBot[i][j + 1], b11 = gridBot[i + 1][j + 1];
-      positions.push(...b00, ...b10, ...b01, ...b10, ...b11, ...b01);
-    }
-  }
-
-  const geom = new THREE.BufferGeometry();
-  geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geom.computeVertexNormals();
-  return {
-    geom,
-    format: `STEP/IGES B-Rep (${pts.length > 0 ? `${pts.length} CAD pts` : 'Tessellated'})`
-  };
-}
-
-async function parseUploaded3DFile(file) {
-  const ext = file.name.split('.').pop().toLowerCase();
-  const arrayBuffer = await file.arrayBuffer();
-  let parsed = null;
-
-  if (ext === 'stl') {
-    parsed = parseBinaryOrAsciiSTL(arrayBuffer);
-  } else if (ext === 'obj') {
-    const text = new TextDecoder('utf-8').decode(arrayBuffer);
-    parsed = parseWavefrontOBJ(text);
-  } else if (ext === 'ply') {
-    const text = new TextDecoder('utf-8').decode(arrayBuffer);
-    parsed = parseAsciiPLY(text);
-  } else {
-    const text = new TextDecoder('utf-8').decode(arrayBuffer);
-    parsed = parseStepOrIgesIsoSurface(text, file.name);
-  }
-
-  if (!parsed || !parsed.geom) {
-    const text = new TextDecoder('utf-8').decode(arrayBuffer);
-    parsed = parseStepOrIgesIsoSurface(text, file.name);
-  }
-
-  const { geom, format } = parsed;
-  geom.computeBoundingBox();
-  const bb = geom.boundingBox;
-  const origSize = new THREE.Vector3();
-  const origCenter = new THREE.Vector3();
-  bb.getSize(origSize);
-  bb.getCenter(origCenter);
-
-  const posAttr = geom.attributes.position;
-  const maxDim = Math.max(1e-5, origSize.x, origSize.y, origSize.z);
-  const scaleFactor = 4.8 / maxDim;
-  geom.translate(-origCenter.x, -origCenter.y, -origCenter.z);
-  geom.scale(scaleFactor, scaleFactor, scaleFactor);
-
-  // Auto-orient uploaded CAD so thin axis is Y (vertical), widest axis is Z (wingspan), and chord/fuselage is X
-  geom.computeBoundingBox();
-  const scaledSize = new THREE.Vector3();
-  geom.boundingBox.getSize(scaledSize);
-  if (scaledSize.z < scaledSize.y && scaledSize.y > scaledSize.x * 0.5) {
-    geom.rotateX(-Math.PI / 2);
-  }
-  geom.computeBoundingBox();
-  geom.boundingBox.getSize(scaledSize);
-  if (scaledSize.x > scaledSize.z * 1.35) {
-    geom.rotateY(Math.PI / 2);
-  }
-
-  geom.computeVertexNormals();
-  geom.computeBoundingBox();
-
-  const finalSize = new THREE.Vector3();
-  geom.boundingBox.getSize(finalSize);
-
-  const unitConvert = maxDim > 50 ? 0.001 : 1.0;
-  const rawScaleInv = 1 / scaleFactor;
-  const lengthM = Number((finalSize.x * rawScaleInv * unitConvert).toFixed(2)) || 4.2;
-  const heightM = Number((finalSize.y * rawScaleInv * unitConvert).toFixed(2)) || 1.2;
-  const spanM = Number((finalSize.z * rawScaleInv * unitConvert).toFixed(2)) || 8.4;
-  const planformArea = Math.max(0.5, Number((lengthM * spanM * 0.55).toFixed(2)));
-  const aspectRatio = Math.max(1.2, Math.min(22.0, Number(((spanM * spanM) / planformArea).toFixed(2))));
-
-  const vertexCount = parsed.rawVertices || posAttr.count;
-  const triangleCount =
-    parsed.rawTriangles || (geom.index ? Math.floor(geom.index.count / 3) : Math.floor(posAttr.count / 3));
-
-  return {
-    bufferGeometry: geom,
-    fileName: file.name,
-    format,
-    vertices: vertexCount,
-    triangles: triangleCount,
-    dims: { lengthM, spanM, heightM, rawMax: maxDim, unitLabel: maxDim > 50 ? 'mm (auto-scaled to m)' : 'm' },
-    chord: Math.max(0.2, lengthM * 0.55),
-    span: spanM,
-    refArea: planformArea,
-    aspectRatio
-  };
-}
-
-// ============================================================================
-// 2C. OFFSCREEN CANVAS CHART RENDERERS & PURE-JS MULTI-PAGE PDF 1.4 GENERATOR
+// 3. OFFSCREEN CANVAS CHART RENDERERS & PURE-JS MULTI-PAGE PDF 1.4 GENERATOR
 // ============================================================================
 function renderResidualChartToDataURL(residualHistory) {
   const canvas = document.createElement('canvas');
   canvas.width = 760;
   canvas.height = 340;
   const ctx = canvas.getContext('2d');
-
   ctx.fillStyle = '#090d16';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.strokeStyle = '#1e293b';
   ctx.lineWidth = 2;
   ctx.strokeRect(1, 1, canvas.width - 2, canvas.height - 2);
-
   ctx.fillStyle = '#e2e8f0';
   ctx.font = 'bold 15px Consolas, monospace';
-  ctx.fillText('SCALED RESIDUAL CONVERGENCE HISTORY (LOG10)', 24, 30);
-
+  ctx.fillText('SOLVER RESIDUAL PREVIEW (LOG10, SYNTHETIC)', 24, 30);
   const padL = 64, padR = 28, padT = 50, padB = 42;
   const w = canvas.width - padL - padR;
   const h = canvas.height - padT - padB;
-
-  ctx.strokeStyle = '#1e293b';
   ctx.lineWidth = 1;
   for (let g = 0; g <= 5; g++) {
     const y = padT + (g / 5) * h;
-    ctx.beginPath();
-    ctx.moveTo(padL, y);
-    ctx.lineTo(padL + w, y);
-    ctx.stroke();
-    const val = (0 - (g / 5) * 6.5).toFixed(1);
+    ctx.strokeStyle = '#1e293b';
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + w, y); ctx.stroke();
     ctx.fillStyle = '#64748b';
     ctx.font = '11px Consolas, monospace';
-    ctx.fillText(`1e${val}`, 14, y + 4);
+    ctx.fillText(`1e${(0 - (g / 5) * 6.5).toFixed(1)}`, 14, y + 4);
   }
-
-  const targetY = padT + (4.0 / 6.5) * h;
-  ctx.strokeStyle = '#10b981';
-  ctx.setLineDash([5, 5]);
-  ctx.beginPath();
-  ctx.moveTo(padL, targetY);
-  ctx.lineTo(padL + w, targetY);
-  ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.fillStyle = '#10b981';
-  ctx.fillText('1e-4 Target', padL + w - 85, targetY - 6);
-
   const series = [
     { key: 'Continuity', color: '#22d3ee' },
     { key: 'X-Velocity', color: '#10b981' },
     { key: 'Energy', color: '#f59e0b' },
     { key: 'k-omega', color: '#a855f7' }
   ];
-
   if (residualHistory.length > 1) {
     series.forEach((s, idx) => {
       ctx.strokeStyle = s.color;
@@ -866,13 +1501,10 @@ function renderResidualChartToDataURL(residualHistory) {
       ctx.beginPath();
       residualHistory.forEach((pt, i) => {
         const x = padL + (i / (residualHistory.length - 1)) * w;
-        const clamped = Math.max(-6.5, Math.min(0, pt[s.key] || 0));
-        const y = padT + (Math.abs(clamped) / 6.5) * h;
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+        const y = padT + (Math.abs(Math.max(-6.5, Math.min(0, pt[s.key] || 0))) / 6.5) * h;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       });
       ctx.stroke();
-
       ctx.fillStyle = s.color;
       ctx.fillRect(padL + idx * 145, canvas.height - 20, 12, 4);
       ctx.fillStyle = '#cbd5e1';
@@ -880,7 +1512,6 @@ function renderResidualChartToDataURL(residualHistory) {
       ctx.fillText(s.key, padL + idx * 145 + 18, canvas.height - 14);
     });
   }
-
   return canvas.toDataURL('image/jpeg', 0.92);
 }
 
@@ -889,1977 +1520,1232 @@ function renderPolarChartToDataURL(polarData, currentAoa) {
   canvas.width = 760;
   canvas.height = 340;
   const ctx = canvas.getContext('2d');
-
   ctx.fillStyle = '#090d16';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.strokeStyle = '#1e293b';
   ctx.lineWidth = 2;
   ctx.strokeRect(1, 1, canvas.width - 2, canvas.height - 2);
-
   ctx.fillStyle = '#e2e8f0';
   ctx.font = 'bold 15px Consolas, monospace';
-  ctx.fillText('ANGLE OF ATTACK POLAR: CL & L/D VS. ALPHA (DEG)', 24, 30);
-
+  ctx.fillText('LIFT CURVE CL(α) & EFFICIENCY L/D(α)', 24, 30);
   const padL = 56, padR = 56, padT = 50, padB = 42;
   const w = canvas.width - padL - padR;
   const h = canvas.height - padT - padB;
-
-  const minCl = -0.6, maxCl = 2.0;
-  const minLd = -15, maxLd = 30;
-
-  ctx.strokeStyle = '#1e293b';
+  const cls = polarData.map((p) => p.CL), lds = polarData.map((p) => p.LD);
+  const minCl = Math.min(-0.4, ...cls) - 0.1, maxCl = Math.max(1.0, ...cls) + 0.1;
+  const minLd = Math.min(-10, ...lds), maxLd = Math.max(20, ...lds) + 2;
   ctx.lineWidth = 1;
   for (let g = 0; g <= 4; g++) {
     const y = padT + (g / 4) * h;
-    ctx.beginPath();
-    ctx.moveTo(padL, y);
-    ctx.lineTo(padL + w, y);
-    ctx.stroke();
-    const clVal = (maxCl - (g / 4) * (maxCl - minCl)).toFixed(1);
-    const ldVal = Math.round(maxLd - (g / 4) * (maxLd - minLd));
+    ctx.strokeStyle = '#1e293b';
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + w, y); ctx.stroke();
     ctx.fillStyle = '#22d3ee';
     ctx.font = '11px Consolas, monospace';
-    ctx.fillText(`CL ${clVal}`, 8, y + 4);
+    ctx.fillText(`CL ${(maxCl - (g / 4) * (maxCl - minCl)).toFixed(1)}`, 4, y + 4);
     ctx.fillStyle = '#10b981';
-    ctx.fillText(`L/D ${ldVal}`, padL + w + 8, y + 4);
+    ctx.fillText(`L/D ${Math.round(maxLd - (g / 4) * (maxLd - minLd))}`, padL + w + 6, y + 4);
   }
-
-  if (polarData.length > 1) {
-    ctx.strokeStyle = '#22d3ee';
+  const a0 = polarData[0].aoa, a1 = polarData[polarData.length - 1].aoa;
+  const X = (a) => padL + ((a - a0) / (a1 - a0)) * w;
+  const draw = (key, color, mn, mx) => {
+    ctx.strokeStyle = color;
     ctx.lineWidth = 2.5;
     ctx.beginPath();
     polarData.forEach((pt, i) => {
-      const x = padL + (i / (polarData.length - 1)) * w;
-      const y = padT + ((maxCl - pt.CL) / (maxCl - minCl)) * h;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      const y = padT + ((mx - pt[key]) / (mx - mn)) * h;
+      if (i === 0) ctx.moveTo(X(pt.aoa), y); else ctx.lineTo(X(pt.aoa), y);
     });
     ctx.stroke();
-
-    ctx.strokeStyle = '#10b981';
-    ctx.lineWidth = 2.5;
-    ctx.beginPath();
-    polarData.forEach((pt, i) => {
-      const x = padL + (i / (polarData.length - 1)) * w;
-      const y = padT + ((maxLd - pt.LD) / (maxLd - minLd)) * h;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
-
-    const aoaFrac = Math.max(0, Math.min(1, (currentAoa - -4) / 26));
-    const curX = padL + aoaFrac * w;
-    ctx.strokeStyle = '#f59e0b';
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath();
-    ctx.moveTo(curX, padT);
-    ctx.lineTo(curX, padT + h);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.fillStyle = '#f59e0b';
-    ctx.fillText(`Operating AoA = ${currentAoa}°`, Math.min(padL + w - 130, Math.max(padL + 6, curX + 6)), padT + 16);
-  }
-
+  };
+  draw('CL', '#22d3ee', minCl, maxCl);
+  draw('LD', '#10b981', minLd, maxLd);
+  const curX = X(Math.max(a0, Math.min(a1, currentAoa)));
+  ctx.strokeStyle = '#f59e0b';
+  ctx.setLineDash([4, 4]);
+  ctx.beginPath(); ctx.moveTo(curX, padT); ctx.lineTo(curX, padT + h); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = '#f59e0b';
+  ctx.fillText(`α = ${currentAoa}°`, Math.min(padL + w - 70, curX + 6), padT + 16);
+  ctx.fillStyle = '#64748b';
+  ctx.fillText(`${a0}°`, padL, padT + h + 18);
+  ctx.fillText(`${a1}°`, padL + w - 24, padT + h + 18);
   return canvas.toDataURL('image/jpeg', 0.92);
 }
 
 function buildStandalonePDFBlob(pageDataUrls) {
   const pageWidth = 612;
   const pageHeight = 792;
-
   const images = pageDataUrls.map((dataUrl) => {
-    const base64 = dataUrl.split(',')[1];
-    const binStr = atob(base64);
+    const binStr = atob(dataUrl.split(',')[1]);
     const bytes = new Uint8Array(binStr.length);
     for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
     return bytes;
   });
-
   const chunks = [];
   let offset = 0;
   const xrefOffsets = [0];
-
   const pushStr = (str) => {
     const arr = new Uint8Array(str.length);
     for (let i = 0; i < str.length; i++) arr[i] = str.charCodeAt(i) & 0xff;
     chunks.push(arr);
     offset += arr.length;
   };
-  const pushBytes = (uint8) => {
-    chunks.push(uint8);
-    offset += uint8.length;
-  };
-
+  const pushBytes = (u8) => { chunks.push(u8); offset += u8.length; };
   pushStr('%PDF-1.4\n%\xFF\xFF\xFF\xFF\n');
-
   xrefOffsets[1] = offset;
   pushStr('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
-
   const pageObjIds = images.map((_, i) => 3 + i * 3);
   xrefOffsets[2] = offset;
   pushStr(`2 0 obj\n<< /Type /Pages /Kids [${pageObjIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${images.length} >>\nendobj\n`);
-
   images.forEach((imgBytes, idx) => {
-    const pageId = 3 + idx * 3;
-    const contentId = pageId + 1;
-    const imgId = pageId + 2;
-    const imgName = `/Im${idx + 1}`;
-
+    const pageId = 3 + idx * 3, contentId = pageId + 1, imgId = pageId + 2, imgName = `/Im${idx + 1}`;
     xrefOffsets[pageId] = offset;
-    pushStr(
-      `${pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] /Resources << /XObject << ${imgName} ${imgId} 0 R >> >> /Contents ${contentId} 0 R >>\nendobj\n`
-    );
-
+    pushStr(`${pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] /Resources << /XObject << ${imgName} ${imgId} 0 R >> >> /Contents ${contentId} 0 R >>\nendobj\n`);
     const contentStream = `q\n${pageWidth} 0 0 ${pageHeight} 0 0 cm\n${imgName} Do\nQ\n`;
     xrefOffsets[contentId] = offset;
     pushStr(`${contentId} 0 obj\n<< /Length ${contentStream.length} >>\nstream\n${contentStream}endstream\nendobj\n`);
-
     xrefOffsets[imgId] = offset;
-    pushStr(
-      `${imgId} 0 obj\n<< /Type /XObject /Subtype /Image /Width 1224 /Height 1584 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${imgBytes.length} >>\nstream\n`
-    );
+    pushStr(`${imgId} 0 obj\n<< /Type /XObject /Subtype /Image /Width 1224 /Height 1584 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${imgBytes.length} >>\nstream\n`);
     pushBytes(imgBytes);
     pushStr('\nendstream\nendobj\n');
   });
-
   const xrefStart = offset;
   const totalObjs = xrefOffsets.length;
   pushStr(`xref\n0 ${totalObjs}\n0000000000 65535 f \n`);
-  for (let i = 1; i < totalObjs; i++) {
-    const padded = String(xrefOffsets[i]).padStart(10, '0');
-    pushStr(`${padded} 00000 n \n`);
-  }
+  for (let i = 1; i < totalObjs; i++) pushStr(`${String(xrefOffsets[i]).padStart(10, '0')} 00000 n \n`);
   pushStr(`trailer\n<< /Size ${totalObjs} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`);
-
   return new Blob(chunks, { type: 'application/pdf' });
 }
 
 // ============================================================================
-// 3. PROCEDURAL 3D AIRCRAFT GEOMETRIES & ANSYS SURFACE LIC + JET COLORMAP
+// 4. GPU SHADERS — surface Cp / Cf / oil-flow on the full-resolution mesh,
+//    animated streamlines. Everything is evaluated per-pixel on the GPU, so
+//    multi-million-triangle uploads stay interactive.
 // ============================================================================
-function createCpColor(normalizedValue) {
-  const t = Math.max(0, Math.min(1, normalizedValue));
-  const color = new THREE.Color();
-  if (t < 0.22) {
-    color.setRGB(0.02, 0.14 + (t / 0.22) * 0.36, 0.72 + (t / 0.22) * 0.26);
-  } else if (t < 0.48) {
-    const s = (t - 0.22) / 0.26;
-    color.setRGB(0.02 * (1 - s), 0.50 + s * 0.45, 0.98 - s * 0.22);
-  } else if (t < 0.70) {
-    const s = (t - 0.48) / 0.22;
-    color.setRGB(s * 0.95, 0.95, 0.76 * (1 - s));
-  } else if (t < 0.86) {
-    const s = (t - 0.70) / 0.16;
-    color.setRGB(0.95 + s * 0.05, 0.95 - s * 0.52, 0.02);
+const GLSL_COMMON = `
+vec3 turbo(float x) {
+  x = clamp(x, 0.0, 1.0);
+  vec4 v4 = vec4(1.0, x, x * x, x * x * x);
+  vec2 v2 = v4.zw * v4.z;
+  return clamp(vec3(
+    dot(v4, vec4(0.13572138, 4.61539260, -42.66032258, 132.13108234)) + dot(v2, vec2(-152.94239396, 59.28637943)),
+    dot(v4, vec4(0.09140261, 2.19418839, 4.84296658, -14.18503333)) + dot(v2, vec2(4.27729857, 2.82956604)),
+    dot(v4, vec4(0.10667330, 12.64194608, -60.58204836, 110.36276771)) + dot(v2, vec2(-89.90310912, 27.34824973))
+  ), 0.0, 1.0);
+}
+float hash12(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vnoise(vec2 p) {
+  vec2 i = floor(p); vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash12(i), hash12(i + vec2(1.0, 0.0)), f.x), mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+`;
+
+const AIRCRAFT_VERT = `
+attribute vec3 bary;
+varying vec3 vObj;
+varying vec3 vNormObj;
+varying vec3 vNormView;
+varying vec3 vView;
+varying vec3 vBary;
+void main() {
+  vObj = position;
+  vNormObj = normal;
+  vNormView = normalize(normalMatrix * normal);
+  vBary = bary;
+  vec4 mv = modelViewMatrix * vec4(position, 1.0);
+  vView = mv.xyz;
+  gl_Position = projectionMatrix * mv;
+}
+`;
+
+const AIRCRAFT_FRAG = `
+uniform float uMode;      // 0 Cp, 1 Cf, 2 solid, 3 mesh
+uniform vec3 uVinf;       // freestream direction in body frame
+uniform float uSinA;
+uniform float uCosA;
+uniform float uLoad;      // compressibility × stall scale on the VLM loading
+uniform sampler2D uLoadTex;
+uniform vec4 uTexBox;
+uniform vec2 uLoadScales;
+uniform float uHasLoad;
+uniform float uPG;
+uniform float uCpVac;
+uniform float uCpStag;
+uniform float uCpMin;
+uniform float uCpMax;
+uniform float uStall;
+uniform float uOil;
+uniform float uReC;
+uniform vec2 uXBody;      // (x_min, 1/length) for regions outside the planform map
+varying vec3 vObj;
+varying vec3 vNormObj;
+varying vec3 vNormView;
+varying vec3 vView;
+varying vec3 vBary;
+${GLSL_COMMON}
+void main() {
+  vec3 nO = normalize(vNormObj);
+  vec3 nV = normalize(vNormView);
+  vec3 viewDir = normalize(-vView);
+  if (dot(nV, viewDir) < 0.0) { nV = -nV; nO = -nO; }
+
+  vec2 uv = clamp(vec2((vObj.x - uTexBox.x) * uTexBox.z, (vObj.z - uTexBox.y) * uTexBox.w), 0.0, 1.0);
+  vec4 tx = texture2D(uLoadTex, uv);
+  float wl = tx.a * uHasLoad;                 // 1 = wing-like section, ~0.2 = fuselage-like, 0 = none
+  float hasRun = step(0.5 / 255.0, wl);
+  float xc = uHasLoad > 0.5 ? tx.b : clamp((vObj.x - uXBody.x) * uXBody.y, 0.0, 1.0);
+  float tc = 0.12 * wl;
+  float dCp = uHasLoad * uLoad * (uSinA * (tx.r * 2.0 - 1.0) * uLoadScales.x + uCosA * (tx.g * 2.0 - 1.0) * uLoadScales.y);
+
+  float side = clamp(nO.y * 3.0, -1.0, 1.0);
+  float sep = uStall * smoothstep(0.25, 0.65, xc) * step(0.0, side) * smoothstep(0.45, 0.8, wl);
+  dCp *= (1.0 - 0.85 * sep);
+
+  float vn = dot(uVinf, nO);
+  vec3 Vt = uVinf - vn * nO;
+  float vt = length(Vt);
+  float du = 0.25 * dCp * side;
+  float uth = 1.4 * tc * sqrt(max(0.0, 1.0 - xc)) * smoothstep(0.0, 0.12, xc) * (1.0 - abs(vn)) * hasRun;
+  float q = max(vt + du + uth, 0.0);
+  float cp = clamp((1.0 - q * q) * uPG, uCpVac, uCpStag);
+
+  vec3 base;
+  if (uMode < 0.5) {
+    base = turbo((cp - uCpMin) / (uCpMax - uCpMin));
+  } else if (uMode < 1.5) {
+    float rex = uReC * max(xc, 0.02);
+    float cf = 0.0592 * pow(rex, -0.2) * pow(max(q, 0.05), 1.8) * (1.0 - 0.92 * sep);
+    float cfRef = 0.0592 * pow(max(uReC * 0.5, 1.0), -0.2);
+    base = turbo(cf / (2.4 * cfRef));
   } else {
-    const s = (t - 0.86) / 0.14;
-    color.setRGB(1.0, 0.43 * (1 - s), 0.02);
-  }
-  return color;
-}
-
-let cachedLICTexture = null;
-function getSurfaceLICStreakTexture() {
-  if (cachedLICTexture) return cachedLICTexture;
-  const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 512;
-  const ctx = canvas.getContext('2d');
-
-  ctx.fillStyle = '#d8dee9';
-  ctx.fillRect(0, 0, 512, 512);
-
-  for (let i = 0; i < 4200; i++) {
-    const y = Math.random() * 512;
-    const x = Math.random() * 512;
-    const len = 35 + Math.random() * 95;
-    const isLight = Math.random() > 0.45;
-    ctx.strokeStyle = isLight ? 'rgba(255,255,255,0.28)' : 'rgba(15,23,42,0.26)';
-    ctx.lineWidth = 0.7 + Math.random() * 1.3;
-    ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.bezierCurveTo(
-      x + len * 0.33,
-      y + (Math.random() - 0.5) * 4,
-      x + len * 0.66,
-      y + (Math.random() - 0.5) * 4,
-      (x + len) % 512,
-      y
-    );
-    ctx.stroke();
+    base = vec3(0.70, 0.74, 0.80);
   }
 
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(4, 4);
-  cachedLICTexture = tex;
-  return tex;
-}
-
-// ============================================================================
-// 3B. REAL-TIME 3D MESH SPATIAL PROFILER (MAKES EVERYTHING CONFORM TO ANY MODEL)
-// ============================================================================
-function extractModelSpatialProfile(meshGroup) {
-  meshGroup.updateMatrixWorld(true);
-  const box = new THREE.Box3().setFromObject(meshGroup);
-  const size = new THREE.Vector3();
-  box.getSize(size);
-
-  const minX = box.min.x;
-  const maxX = box.max.x;
-  const minY = box.min.y;
-  const maxY = box.max.y;
-  const minZ = box.min.z;
-  const maxZ = box.max.z;
-  const halfSpan = Math.max(0.6, Math.max(Math.abs(minZ), Math.abs(maxZ)));
-
-  const nSpan = 64;
-  const nChord = 28;
-  const xLE = new Float32Array(nSpan).fill(Infinity);
-  const xTE = new Float32Array(nSpan).fill(-Infinity);
-  const yTopMax = new Float32Array(nSpan).fill(-Infinity);
-  const yBotMin = new Float32Array(nSpan).fill(Infinity);
-
-  const yTopGrid = new Float32Array(nSpan * nChord).fill(-Infinity);
-  const yBotGrid = new Float32Array(nSpan * nChord).fill(Infinity);
-
-  const v = new THREE.Vector3();
-
-  // Pass 1: Find exact Leading Edge xLE(z) and Trailing Edge xTE(z) at each spanwise station
-  meshGroup.traverse((child) => {
-    if (child.isMesh && child.geometry?.attributes?.position) {
-      const pos = child.geometry.attributes.position;
-      const step = pos.count > 90000 ? Math.ceil(pos.count / 90000) : 1;
-      for (let i = 0; i < pos.count; i += step) {
-        v.fromBufferAttribute(pos, i).applyMatrix4(child.matrix);
-        const zNorm = (v.z + halfSpan) / (2 * halfSpan);
-        const iz = Math.max(0, Math.min(nSpan - 1, Math.floor(zNorm * nSpan)));
-        if (v.x < xLE[iz]) xLE[iz] = v.x;
-        if (v.x > xTE[iz]) xTE[iz] = v.x;
-        if (v.y > yTopMax[iz]) yTopMax[iz] = v.y;
-        if (v.y < yBotMin[iz]) yBotMin[iz] = v.y;
-      }
-    }
-  });
-
-  // Fill any empty spanwise bins by interpolating neighbors
-  for (let pass = 0; pass < 6; pass++) {
-    for (let iz = 0; iz < nSpan; iz++) {
-      if (!Number.isFinite(xLE[iz]) || xTE[iz] <= xLE[iz]) {
-        const left = iz > 0 && Number.isFinite(xLE[iz - 1]) ? iz - 1 : -1;
-        const right = iz < nSpan - 1 && Number.isFinite(xLE[iz + 1]) ? iz + 1 : -1;
-        if (left >= 0 && right >= 0) {
-          xLE[iz] = 0.5 * (xLE[left] + xLE[right]);
-          xTE[iz] = 0.5 * (xTE[left] + xTE[right]);
-          yTopMax[iz] = 0.5 * (yTopMax[left] + yTopMax[right]);
-          yBotMin[iz] = 0.5 * (yBotMin[left] + yBotMin[right]);
-        } else if (left >= 0) {
-          xLE[iz] = xLE[left];
-          xTE[iz] = xTE[left];
-          yTopMax[iz] = yTopMax[left];
-          yBotMin[iz] = yBotMin[left];
-        } else if (right >= 0) {
-          xLE[iz] = xLE[right];
-          xTE[iz] = xTE[right];
-          yTopMax[iz] = yTopMax[right];
-          yBotMin[iz] = yBotMin[right];
-        } else {
-          xLE[iz] = minX;
-          xTE[iz] = maxX;
-          yTopMax[iz] = 0.15;
-          yBotMin[iz] = -0.15;
-        }
-      }
-    }
+  if (uOil > 0.001 && uMode < 1.5) {
+    vec3 tdir = vt > 1e-4 ? Vt / vt : vec3(1.0, 0.0, 0.0);
+    if (sep > 0.35) tdir = -tdir;
+    vec3 bdir = normalize(cross(nO, tdir) + vec3(1e-6));
+    float along = dot(vObj, tdir);
+    float across = dot(vObj, bdir);
+    float streak = 0.6 * vnoise(vec2(across * 95.0, along * 5.0)) + 0.4 * vnoise(vec2(across * 230.0, along * 12.0));
+    base *= mix(1.0, 0.7 + 0.55 * streak, uOil);
   }
 
-  // Smooth spanwise xLE and xTE slightly to prevent facet jitter
-  const smoothXLE = new Float32Array(nSpan);
-  const smoothXTE = new Float32Array(nSpan);
-  for (let iz = 0; iz < nSpan; iz++) {
-    const i0 = Math.max(0, iz - 1);
-    const i2 = Math.min(nSpan - 1, iz + 1);
-    smoothXLE[iz] = 0.25 * xLE[i0] + 0.5 * xLE[iz] + 0.25 * xLE[i2];
-    smoothXTE[iz] = 0.25 * xTE[i0] + 0.5 * xTE[iz] + 0.25 * xTE[i2];
-  }
-
-  // Pass 2: Build 2D Upper/Lower Surface Height Grid yTop(z, x/c) and yBot(z, x/c)
-  meshGroup.traverse((child) => {
-    if (child.isMesh && child.geometry?.attributes?.position) {
-      const pos = child.geometry.attributes.position;
-      const step = pos.count > 90000 ? Math.ceil(pos.count / 90000) : 1;
-      for (let i = 0; i < pos.count; i += step) {
-        v.fromBufferAttribute(pos, i).applyMatrix4(child.matrix);
-        const zNorm = (v.z + halfSpan) / (2 * halfSpan);
-        const iz = Math.max(0, Math.min(nSpan - 1, Math.floor(zNorm * nSpan)));
-        const c = Math.max(0.15, smoothXTE[iz] - smoothXLE[iz]);
-        const xc = (v.x - smoothXLE[iz]) / c;
-        if (xc >= -0.05 && xc <= 1.05) {
-          const ix = Math.max(0, Math.min(nChord - 1, Math.floor(Math.max(0, Math.min(0.999, xc)) * nChord)));
-          const cellIdx = iz * nChord + ix;
-          if (v.y > yTopGrid[cellIdx]) yTopGrid[cellIdx] = v.y;
-          if (v.y < yBotGrid[cellIdx]) yBotGrid[cellIdx] = v.y;
-        }
-      }
-    }
-  });
-
-  // Fill empty chord cells along each span station
-  for (let iz = 0; iz < nSpan; iz++) {
-    const fallbackMidY = 0.5 * (yTopMax[iz] + yBotMin[iz]);
-    for (let pass = 0; pass < 6; pass++) {
-      for (let ix = 0; ix < nChord; ix++) {
-        const idx = iz * nChord + ix;
-        if (!Number.isFinite(yTopGrid[idx]) || yTopGrid[idx] < yBotGrid[idx]) {
-          const prev = ix > 0 && Number.isFinite(yTopGrid[idx - 1]) ? idx - 1 : -1;
-          const next = ix < nChord - 1 && Number.isFinite(yTopGrid[idx + 1]) ? idx + 1 : -1;
-          if (prev >= 0 && next >= 0) {
-            yTopGrid[idx] = 0.5 * (yTopGrid[prev] + yTopGrid[next]);
-            yBotGrid[idx] = 0.5 * (yBotGrid[prev] + yBotGrid[next]);
-          } else if (prev >= 0) {
-            yTopGrid[idx] = yTopGrid[prev];
-            yBotGrid[idx] = yBotGrid[prev];
-          } else if (next >= 0) {
-            yTopGrid[idx] = yTopGrid[next];
-            yBotGrid[idx] = yBotGrid[next];
-          } else {
-            const arch = Math.sin(((ix + 0.5) / nChord) * Math.PI);
-            yTopGrid[idx] = fallbackMidY + 0.08 * arch;
-            yBotGrid[idx] = fallbackMidY - 0.06 * arch;
-          }
-        }
-      }
-    }
-  }
-
-  // Exact wingtip coordinates (at 96% span on left and right)
-  const izRightTip = nSpan - 2;
-  const izLeftTip = 1;
-  const rightTipPos = new THREE.Vector3(
-    smoothXTE[izRightTip],
-    0.5 * (yTopMax[izRightTip] + yBotMin[izRightTip]),
-    halfSpan * 0.96
-  );
-  const leftTipPos = new THREE.Vector3(
-    smoothXTE[izLeftTip],
-    0.5 * (yTopMax[izLeftTip] + yBotMin[izLeftTip]),
-    -halfSpan * 0.96
-  );
-
-  const rootChord = Math.max(0.25, smoothXTE[Math.floor(nSpan / 2)] - smoothXLE[Math.floor(nSpan / 2)]);
-  const chordRatios = new Float32Array(nSpan);
-  for (let iz = 0; iz < nSpan; iz++) {
-    chordRatios[iz] = Math.max(0.08, (smoothXTE[iz] - smoothXLE[iz]) / rootChord);
-  }
-
-  return {
-    minX,
-    maxX,
-    minY,
-    maxY,
-    minZ,
-    maxZ,
-    halfSpan,
-    rootChord,
-    nSpan,
-    nChord,
-    xLE: smoothXLE,
-    xTE: smoothXTE,
-    yTopMax,
-    yBotMin,
-    yTopGrid,
-    yBotGrid,
-    chordRatios,
-    rightTipPos,
-    leftTipPos
-  };
-}
-
-function sampleModelProfile(profile, zWorld, xWorld) {
-  if (!profile) {
-    return { xLE: -1.0, xTE: 1.0, chord: 2.0, xc: 0.5, yTop: 0.15, yBot: -0.15, yMid: 0, chordRatio: 1.0 };
-  }
-  const zClamped = Math.max(-profile.halfSpan, Math.min(profile.halfSpan, zWorld));
-  const zNorm = (zClamped + profile.halfSpan) / (2 * profile.halfSpan);
-  const fz = zNorm * (profile.nSpan - 1);
-  const iz0 = Math.max(0, Math.min(profile.nSpan - 1, Math.floor(fz)));
-  const iz1 = Math.min(profile.nSpan - 1, iz0 + 1);
-  const wz = fz - iz0;
-
-  const xLE = profile.xLE[iz0] * (1 - wz) + profile.xLE[iz1] * wz;
-  const xTE = profile.xTE[iz0] * (1 - wz) + profile.xTE[iz1] * wz;
-  const chord = Math.max(0.18, xTE - xLE);
-  const xc = (xWorld - xLE) / chord;
-  const chordRatio = profile.chordRatios[iz0] * (1 - wz) + profile.chordRatios[iz1] * wz;
-
-  const xcClamped = Math.max(0, Math.min(0.999, xc));
-  const ix = Math.floor(xcClamped * profile.nChord);
-  const yTop0 = profile.yTopGrid[iz0 * profile.nChord + ix];
-  const yTop1 = profile.yTopGrid[iz1 * profile.nChord + ix];
-  const yBot0 = profile.yBotGrid[iz0 * profile.nChord + ix];
-  const yBot1 = profile.yBotGrid[iz1 * profile.nChord + ix];
-
-  const yTop = yTop0 * (1 - wz) + yTop1 * wz;
-  const yBot = yBot0 * (1 - wz) + yBot1 * wz;
-  const yMid = 0.5 * (yTop + yBot);
-
-  return { xLE, xTE, chord, xc, yTop, yBot, yMid, chordRatio };
-}
-
-function applyAircraftVertexCpColors(meshGroup, mach, aoaDeg, sideslipDeg, viewMode, profile) {
-  const alphaRad = (aoaDeg * Math.PI) / 180;
-  const betaRad = (sideslipDeg * Math.PI) / 180;
-  const licTex = getSurfaceLICStreakTexture();
-  const activeProfile = profile || extractModelSpatialProfile(meshGroup);
-  const halfSpan = activeProfile.halfSpan;
-
-  const flowDir = new THREE.Vector3(
-    Math.cos(alphaRad) * Math.cos(betaRad),
-    -Math.sin(alphaRad),
-    Math.sin(betaRad)
-  ).normalize();
-
-  meshGroup.traverse((child) => {
-    if (child.isMesh && child.geometry) {
-      const geom = child.geometry;
-      const pos = geom.attributes.position;
-      const norm = geom.attributes.normal;
-      if (!pos || !norm) return;
-
-      if (!geom.attributes.uv) {
-        const uvs = new Float32Array(pos.count * 2);
-        for (let i = 0; i < pos.count; i++) {
-          const px = pos.getX(i);
-          const py = pos.getY(i);
-          const pz = pos.getZ(i);
-          uvs[i * 2] = (px + 3.5) * 0.45;
-          uvs[i * 2 + 1] = (pz + py * 0.5 + 3.5) * 0.45;
-        }
-        geom.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-      }
-
-      const colors = new Float32Array(pos.count * 3);
-      const localPos = new THREE.Vector3();
-      const worldPos = new THREE.Vector3();
-      const localNorm = new THREE.Vector3();
-      const normalMatrix = new THREE.Matrix3().getNormalMatrix(child.matrix);
-
-      for (let i = 0; i < pos.count; i++) {
-        localPos.fromBufferAttribute(pos, i);
-        worldPos.copy(localPos).applyMatrix4(child.matrix);
-        localNorm.fromBufferAttribute(norm, i).applyMatrix3(normalMatrix).normalize();
-
-        const absZ = Math.abs(worldPos.z);
-        const spanRatio = Math.min(1.0, absZ / halfSpan);
-
-        const station = sampleModelProfile(activeProfile, worldPos.z, worldPos.x);
-        const xc = station.xc;
-
-        const windwardImpact = Math.max(0, -localNorm.dot(flowDir));
-        const isUpperSurface = localNorm.y >= -0.05 || worldPos.y >= station.yMid;
-
-        const localThickness = Math.max(0.04, station.yTop - station.yBot);
-        const thicknessRatio = localThickness / station.chord;
-        const liftingSurfaceWeight = Math.max(
-          0.18,
-          Math.min(1.0, Math.pow(spanRatio, 0.55) * 1.15 + (thicknessRatio < 0.22 ? 0.35 : 0.0))
-        );
-
-        const streakWave =
-          0.055 * Math.sin(absZ * 18.0 + worldPos.x * 5.5) +
-          0.035 * Math.cos(absZ * 32.0 - worldPos.x * 8.0);
-
-        let c;
-        if (viewMode === 'mesh') {
-          c = new THREE.Color(0x22d3ee);
-        } else if (viewMode === 'cad') {
-          c = new THREE.Color(0x94a3b8);
-        } else if (viewMode === 'cf') {
-          const lePeak = Math.exp(-Math.pow((xc - 0.08) / 0.11, 2));
-          const midChordShear = 0.44 * Math.exp(-Math.pow((xc - 0.38) / 0.25, 2));
-          const stallSeparation =
-            aoaDeg > 11 && isUpperSurface && xc > 0.52
-              ? Math.min(0.65, ((aoaDeg - 11) / 10) * ((xc - 0.52) / 0.48))
-              : 0;
-          const cfScalar = Math.min(
-            0.99,
-            0.08 +
-              liftingSurfaceWeight * (0.72 * lePeak + midChordShear) +
-              0.25 * windwardImpact +
-              stallSeparation +
-              streakWave
-          );
-          c = createCpColor(Math.max(0.02, cfScalar));
-        } else {
-          const leHotspot = Math.exp(-Math.pow((xc - 0.10) / 0.095, 2));
-          const shockPos = Math.min(0.68, 0.38 + Math.max(0, mach - 0.7) * 0.25);
-          const rooftopSuction =
-            (0.42 + 0.24 * Math.min(1.5, mach) + Math.max(0, aoaDeg) * 0.018) *
-            Math.exp(-Math.pow((xc - shockPos) / 0.24, 2));
-          const tipVortexSuction = spanRatio > 0.88 ? ((spanRatio - 0.88) / 0.12) * 0.36 : 0;
-
-          const surfaceSignBoost = isUpperSurface ? 1.0 : 0.58;
-          const jetScalar =
-            0.07 +
-            liftingSurfaceWeight *
-              surfaceSignBoost *
-              (0.78 * leHotspot + rooftopSuction + tipVortexSuction) +
-            windwardImpact * 0.26 +
-            streakWave;
-
-          c = createCpColor(Math.max(0.02, Math.min(0.99, jetScalar)));
-        }
-
-        colors[i * 3] = c.r;
-        colors[i * 3 + 1] = c.g;
-        colors[i * 3 + 2] = c.b;
-      }
-
-      geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-      geom.attributes.color.needsUpdate = true;
-
-      if (child.material) {
-        child.material.vertexColors = true;
-        child.material.wireframe = viewMode === 'mesh';
-        child.material.map = viewMode === 'cp' || viewMode === 'cf' ? licTex : null;
-        child.material.bumpMap = viewMode === 'cp' || viewMode === 'cf' ? licTex : null;
-        child.material.bumpScale = 0.012;
-        child.material.roughness = viewMode === 'cad' ? 0.25 : 0.38;
-        child.material.metalness = viewMode === 'cad' ? 0.55 : 0.12;
-        child.material.needsUpdate = true;
-      }
-    }
-  });
-}
-
-function buildProceduralAircraft(geometryKey) {
-  const group = new THREE.Group();
-  const baseMat = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    roughness: 0.36,
-    metalness: 0.14,
-    side: THREE.DoubleSide
-  });
-
-  const addMirroredWing = (rootChord, tipChord, halfSpan, sweepX, thickness, yOffset = 0, dihedral = 0) => {
-    for (const sign of [-1, 1]) {
-      const shape = new THREE.Shape();
-      shape.moveTo(-rootChord * 0.5, 0);
-      shape.lineTo(rootChord * 0.5, 0);
-      shape.lineTo(sweepX + tipChord * 0.5, halfSpan);
-      shape.lineTo(sweepX - tipChord * 0.5, halfSpan);
-      shape.closePath();
-
-      const extrude = new THREE.ExtrudeGeometry(shape, {
-        depth: thickness,
-        bevelEnabled: true,
-        bevelSegments: 8,
-        steps: 3,
-        bevelSize: thickness * 0.55,
-        bevelThickness: thickness * 0.55
-      });
-      extrude.rotateX(Math.PI / 2);
-      if (sign < 0) extrude.scale(1, 1, -1);
-
-      const pos = extrude.attributes.position;
-      for (let i = 0; i < pos.count; i++) {
-        const z = pos.getZ(i);
-        const y = pos.getY(i);
-        pos.setY(i, y + Math.abs(z) * dihedral + yOffset);
-      }
-      extrude.computeVertexNormals();
-      group.add(new THREE.Mesh(extrude, baseMat.clone()));
-    }
-  };
-
-  if (geometryKey === 'delta_jet') {
-    const fuseGeom = new THREE.CylinderGeometry(0.18, 0.26, 4.8, 36, 28);
-    fuseGeom.rotateZ(Math.PI / 2);
-    fuseGeom.scale(1, 0.72, 1.15);
-    group.add(new THREE.Mesh(fuseGeom, baseMat.clone()));
-
-    const noseGeom = new THREE.ConeGeometry(0.18, 1.7, 36, 16);
-    noseGeom.rotateZ(Math.PI / 2);
-    noseGeom.scale(1, 0.72, 1.15);
-    noseGeom.translate(-3.25, 0, 0);
-    group.add(new THREE.Mesh(noseGeom, baseMat.clone()));
-
-    const canopyGeom = new THREE.SphereGeometry(0.24, 28, 18);
-    canopyGeom.scale(2.8, 0.72, 0.78);
-    canopyGeom.translate(-1.35, 0.16, 0);
-    group.add(new THREE.Mesh(canopyGeom, baseMat.clone()));
-
-    addMirroredWing(2.9, 0.42, 2.75, 1.25, 0.08, -0.02, -0.01);
-    addMirroredWing(0.95, 0.18, 0.72, 0.65, 0.05, 0.04, 0.02);
-
-    for (const sign of [-1, 1]) {
-      const tailShape = new THREE.Shape();
-      tailShape.moveTo(0, 0);
-      tailShape.lineTo(1.05, 0);
-      tailShape.lineTo(1.4, 0.92);
-      tailShape.lineTo(0.75, 0.92);
-      tailShape.closePath();
-      const tailGeom = new THREE.ExtrudeGeometry(tailShape, {
-        depth: 0.04,
-        bevelEnabled: true,
-        bevelSize: 0.015,
-        bevelThickness: 0.015
-      });
-      tailGeom.translate(1.05, 0.08, sign * 0.36);
-      tailGeom.rotateX(sign * 0.24);
-      group.add(new THREE.Mesh(tailGeom, baseMat.clone()));
-    }
-  } else if (geometryKey === 'bwb_uav') {
-    const centerBody = new THREE.SphereGeometry(1.15, 48, 32);
-    centerBody.scale(1.95, 0.22, 1.25);
-    group.add(new THREE.Mesh(centerBody, baseMat.clone()));
-    addMirroredWing(2.3, 0.35, 3.65, 1.35, 0.09, 0.0, 0.03);
-  } else if (geometryKey === 'male_drone') {
-    const fuseGeom = new THREE.CylinderGeometry(0.16, 0.14, 3.9, 32, 20);
-    fuseGeom.rotateZ(Math.PI / 2);
-    group.add(new THREE.Mesh(fuseGeom, baseMat.clone()));
-
-    const noseDome = new THREE.SphereGeometry(0.22, 28, 20);
-    noseDome.scale(2.1, 0.95, 0.95);
-    noseDome.translate(-1.95, 0.04, 0);
-    group.add(new THREE.Mesh(noseDome, baseMat.clone()));
-
-    addMirroredWing(0.58, 0.26, 4.4, 0.15, 0.06, 0.05, 0.02);
-
-    for (const sign of [-1, 1]) {
-      const vTail = new THREE.BoxGeometry(0.45, 0.85, 0.04);
-      vTail.rotateZ(-0.25);
-      vTail.rotateX(sign * 0.55);
-      vTail.translate(1.75, 0.32, sign * 0.25);
-      group.add(new THREE.Mesh(vTail, baseMat.clone()));
-    }
+  vec3 L1 = normalize(vec3(0.35, 0.75, 0.6));
+  vec3 L2 = normalize(vec3(-0.6, -0.25, 0.4));
+  float d1 = max(dot(nV, L1), 0.0);
+  float d2 = max(dot(nV, L2), 0.0);
+  vec3 H = normalize(L1 + viewDir);
+  vec3 col;
+  if (uMode > 1.5) {
+    float sp = pow(max(dot(nV, H), 0.0), 40.0);
+    col = base * (0.26 + 0.62 * d1 + 0.22 * d2 + 0.12 * (0.5 + 0.5 * nV.y)) + vec3(0.5) * sp;
   } else {
-    // High-detail Commercial Transport Airliner
-    const fuseGeom = new THREE.CylinderGeometry(0.28, 0.28, 4.8, 44, 36);
-    fuseGeom.rotateZ(Math.PI / 2);
-    group.add(new THREE.Mesh(fuseGeom, baseMat.clone()));
+    float sp = pow(max(dot(nV, H), 0.0), 60.0);
+    col = base * (0.55 + 0.42 * d1 + 0.12 * d2) + vec3(0.22) * sp;
+  }
+  if (uMode > 2.5) {
+    vec3 bw = fwidth(vBary);
+    vec3 e3 = smoothstep(vec3(0.0), bw * 1.3, vBary);
+    float edge = 1.0 - min(min(e3.x, e3.y), e3.z);
+    // fade edges where triangles shrink below a few pixels so dense meshes stay readable
+    float density = 1.0 - smoothstep(0.12, 0.45, max(bw.x, max(bw.y, bw.z)));
+    col = mix(col * 0.72, vec3(0.13, 0.83, 0.93), edge * 0.85 * density);
+  }
+  gl_FragColor = vec4(col, 1.0);
+}
+`;
 
-    const noseCone = new THREE.SphereGeometry(0.28, 36, 28);
-    noseCone.scale(2.6, 0.96, 0.98);
-    noseCone.translate(-2.4, -0.01, 0);
-    group.add(new THREE.Mesh(noseCone, baseMat.clone()));
+const STREAM_VERT = `
+attribute float aSpeed;
+attribute float aTime;
+attribute float aSeed;
+varying float vSpeed;
+varying float vTime;
+varying float vSeed;
+void main() {
+  vSpeed = aSpeed; vTime = aTime; vSeed = aSeed;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
 
-    const tailCone = new THREE.ConeGeometry(0.28, 1.45, 36, 18);
-    tailCone.rotateZ(-Math.PI / 2);
-    tailCone.translate(3.1, 0.03, 0);
-    group.add(new THREE.Mesh(tailCone, baseMat.clone()));
+const STREAM_FRAG = `
+uniform float uTime;
+uniform vec2 uRange;   // x = slow-side span below V∞, y = fast-side span above V∞
+uniform float uKind;
+uniform float uOpacity;
+uniform float uAnimate;
+varying float vSpeed;
+varying float vTime;
+varying float vSeed;
+${GLSL_COMMON}
+void main() {
+  // diverging palette centred on the freestream speed: blue = slower, pale = V∞, orange = faster
+  float ds = vSpeed - 1.0;
+  float t = clamp(0.5 + 0.5 * ds / max(ds < 0.0 ? uRange.x : uRange.y, 1e-3), 0.0, 1.0);
+  vec3 slow = vec3(0.16, 0.38, 1.0), mid = vec3(0.6, 0.84, 0.95), fast = vec3(1.0, 0.45, 0.12);
+  vec3 c = t < 0.5 ? mix(slow, mid, t * 2.0) : mix(mid, fast, (t - 0.5) * 2.0);
+  if (uKind > 0.5) c = mix(vec3(0.2, 0.75, 1.0), vec3(0.95, 0.99, 1.0), smoothstep(0.3, 0.9, t));
+  float ph = fract(vTime * 0.8 - uTime * 0.45 + vSeed * 7.0);
+  float pulse = uAnimate * smoothstep(0.0, 0.06, ph) * (1.0 - smoothstep(0.06, 0.5, ph));
+  float a = uOpacity * (0.42 + 0.75 * pulse);
+  gl_FragColor = vec4(c * (0.8 + 0.55 * pulse), a);
+}
+`;
 
-    addMirroredWing(1.42, 0.34, 3.85, 1.55, 0.085, -0.08, 0.045);
+// ============================================================================
+// 5. SMALL THREE.JS HELPERS
+// ============================================================================
+function makeArrow(color, radius = 0.03) {
+  const g = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.45, roughness: 0.35, metalness: 0.1 });
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 16), mat);
+  const head = new THREE.Mesh(new THREE.ConeGeometry(1, 1, 22), mat);
+  g.add(shaft, head);
+  g.userData = { shaft, head, radius };
+  return g;
+}
+const _UP = new THREE.Vector3(0, 1, 0);
+function setArrow(arrow, origin, dir, length) {
+  const { shaft, head, radius } = arrow.userData;
+  const L = Math.max(length, 1e-3);
+  const headLen = Math.min(L * 0.4, radius * 7);
+  const shaftLen = Math.max(L - headLen, 1e-4);
+  shaft.scale.set(radius, shaftLen, radius);
+  shaft.position.set(0, shaftLen / 2, 0);
+  head.scale.set(radius * 2.6, headLen, radius * 2.6);
+  head.position.set(0, shaftLen + headLen / 2, 0);
+  arrow.position.copy(origin);
+  const d = dir.clone();
+  if (d.lengthSq() < 1e-12) d.set(0, 1, 0);
+  arrow.quaternion.setFromUnitVectors(_UP, d.normalize());
+}
 
-    for (const sign of [-1, 1]) {
-      const nacelle = new THREE.CylinderGeometry(0.16, 0.14, 0.78, 28, 14);
-      nacelle.rotateZ(Math.PI / 2);
-      nacelle.translate(-0.18, -0.24, sign * 1.28);
-      group.add(new THREE.Mesh(nacelle, baseMat.clone()));
+function disposeObject(obj) {
+  if (!obj) return;
+  obj.traverse((o) => {
+    if (o.geometry) o.geometry.dispose();
+    if (o.material) (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => m.dispose());
+  });
+}
 
-      const pylon = new THREE.BoxGeometry(0.45, 0.14, 0.04);
-      pylon.translate(-0.08, -0.14, sign * 1.28);
-      group.add(new THREE.Mesh(pylon, baseMat.clone()));
-
-      const winglet = new THREE.BoxGeometry(0.32, 0.42, 0.03);
-      winglet.rotateZ(-0.38);
-      winglet.rotateX(sign * 0.18);
-      winglet.translate(1.58, 0.25, sign * 3.84);
-      group.add(new THREE.Mesh(winglet, baseMat.clone()));
-    }
-
-    addMirroredWing(0.68, 0.22, 1.28, 0.55, 0.045, 0.06, 0.04);
-    for (const sign of [-1, 1]) {
-      group.children[group.children.length - (sign > 0 ? 1 : 2)].position.x = 2.85;
-    }
-
-    const vFinShape = new THREE.Shape();
-    vFinShape.moveTo(0, 0);
-    vFinShape.lineTo(0.95, 0);
-    vFinShape.lineTo(1.45, 1.15);
-    vFinShape.lineTo(0.85, 1.15);
-    vFinShape.closePath();
-    const vFinGeom = new THREE.ExtrudeGeometry(vFinShape, {
-      depth: 0.045,
-      bevelEnabled: true,
-      bevelSegments: 4,
-      bevelSize: 0.018,
-      bevelThickness: 0.018
+// Per-station load anchor points (body frame) for the lift ribbon & drag arrows
+function stationAnchors(an, aoaDeg) {
+  const a = (aoaDeg * Math.PI) / 180;
+  const sa = Math.sin(a), ca = Math.cos(a);
+  return an.stations.map((st, k) => {
+    const runs = an.runData[k];
+    if (!runs.length) return { z: st.zc, has: false, xb: 0, top: 0, yMid: 0, xte: 0, c: 0 };
+    let g = 0, xw = 0, best = null, bestG = -1;
+    let xmin = Infinity, xmax = -Infinity;
+    runs.forEach((r) => {
+      const gi = sa * r.gA + ca * r.gC;
+      g += gi;
+      xw += sa * r.xbA + ca * r.xbC;
+      if (Math.abs(gi) > bestG) { bestG = Math.abs(gi); best = r; }
+      xmin = Math.min(xmin, r.xs); xmax = Math.max(xmax, r.xe);
     });
-    vFinGeom.translate(2.25, 0.18, -0.022);
-    group.add(new THREE.Mesh(vFinGeom, baseMat.clone()));
-  }
-
-  return group;
+    let xb = Math.abs(g) > 1e-9 ? xw / g : best.xs + 0.25 * best.c;
+    xb = Math.max(xmin, Math.min(xmax, xb));
+    return { z: st.zc, has: true, xb, top: best.yMean + 0.5 * best.tmax, yMid: best.yMean, xte: best.xe, c: best.c };
+  });
 }
 
+function percentileRange(arr, lo = 0.04, hi = 0.97) {
+  if (!arr.length) return [0.6, 1.3];
+  const step = Math.max(1, Math.floor(arr.length / 4000));
+  const s = [];
+  for (let i = 0; i < arr.length; i += step) s.push(arr[i]);
+  s.sort((p, q) => p - q);
+  const a = s[Math.floor(lo * (s.length - 1))], b = s[Math.floor(hi * (s.length - 1))];
+  return b - a < 0.05 ? [a - 0.1, b + 0.1] : [a, b];
+}
+
+const STREAM_CSS = 'linear-gradient(to right, rgb(41,97,255), rgb(153,214,242) 50%, rgb(255,115,31))';
+const TURBO_CSS = `linear-gradient(to right, ${[0, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9, 1]
+  .map((t) => { const c = turboColor(t); return `rgb(${Math.round(c[0] * 255)},${Math.round(c[1] * 255)},${Math.round(c[2] * 255)}) ${Math.round(t * 100)}%`; })
+  .join(', ')})`;
+
 // ============================================================================
-// 4. MAIN AEROFLOW MCP STUDIO COMPONENT
+// 6. FLIGHT REGIME PRESETS (conditions only — the geometry is always yours)
+// ============================================================================
+const FLIGHT_REGIME_PRESETS = [
+  { id: 'transonic_cruise', label: 'Airliner Cruise', badge: 'M 0.82 · 35k ft', mach: 0.82, aoa: 3.5, sideslip: 0, altitude: 10668, yPlus: 1.0, turbulence: 'k-omega-sst', meshDensity: 'fine' },
+  { id: 'high_aoa_climb', label: 'High-Alpha Climb', badge: 'M 0.28 · AoA 11.5°', mach: 0.28, aoa: 11.5, sideslip: 2, altitude: 1200, yPlus: 1.0, turbulence: 'k-omega-sst', meshDensity: 'fine' },
+  { id: 'uav_loiter', label: 'Low-Speed UAV', badge: 'M 0.08 · 1,500m', mach: 0.08, aoa: 4.0, sideslip: 0, altitude: 1500, yPlus: 1.0, turbulence: 'k-omega-sst', meshDensity: 'medium' },
+  { id: 'supersonic_dash', label: 'Supersonic Dash', badge: 'M 1.65 · 45k ft', mach: 1.65, aoa: 3.0, sideslip: 0, altitude: 13716, yPlus: 1.0, turbulence: 'spalart-allmaras', meshDensity: 'ultra' }
+];
+
+const tick = () => new Promise((r) => setTimeout(r, 16));
+
+// ============================================================================
+// 7. MAIN AEROFLOW MCP STUDIO COMPONENT
 // ============================================================================
 export default function App() {
-  const [geometry, setGeometry] = useState('commercial_wing');
-  const [cadFileName, setCadFileName] = useState('airliner_transonic_crm.step');
-  const [customCadData, setCustomCadData] = useState(null);
-  const [mach, setMach] = useState(0.82);
-  const [aoa, setAoa] = useState(3.5);
+  // ---- model & conditions --------------------------------------------------
+  const [model, setModel] = useState(null);
+  const [loading, setLoading] = useState(null);
+  const [loadError, setLoadError] = useState(null);
+  const [dragOver, setDragOver] = useState(false);
+  const [units, setUnits] = useState('auto');
+  const [sRefInput, setSRefInput] = useState('');
+  const [cRefInput, setCRefInput] = useState('');
+
+  const [mach, setMach] = useState(0.2);
+  const [aoa, setAoa] = useState(4.0);
   const [sideslip, setSideslip] = useState(0.0);
-  const [altitude, setAltitude] = useState(10668);
-  const [chord, setChord] = useState(4.1);
-  const [refArea, setRefArea] = useState(128.0);
+  const [altitude, setAltitude] = useState(1000);
   const [targetYPlus, setTargetYPlus] = useState(1.0);
-  const [prismLayers, setPrismLayers] = useState(18);
+  const [prismLayers] = useState(18);
   const [meshDensity, setMeshDensity] = useState('fine');
   const [turbulence, setTurbulence] = useState('k-omega-sst');
-  const [iterations, setIterations] = useState(250);
+  const [iterations] = useState(250);
 
-  // Clean Viewport Layer Toggles
+  // ---- viewport layers ------------------------------------------------------
   const [viewMode, setViewMode] = useState('cp');
   const [showStreamlines, setShowStreamlines] = useState(true);
-  const [showForceVectors, setShowForceVectors] = useState(false);
-  const [showSpanwiseLoad, setShowSpanwiseLoad] = useState(false);
   const [showVortices, setShowVortices] = useState(false);
+  const [showForces, setShowForces] = useState(true);
+  const [showLift, setShowLift] = useState(false);
+  const [showDrag, setShowDrag] = useState(false);
+  const [showOil, setShowOil] = useState(true);
   const [showGrid, setShowGrid] = useState(false);
+  const [animateFlow, setAnimateFlow] = useState(true);
+  const [flowStats, setFlowStats] = useState(null);
 
-  // Right Panel Tabs & Pipeline State
-  const [rightTab, setRightTab] = useState('mcp');
+  // ---- panels ---------------------------------------------------------------
+  const [rightTab, setRightTab] = useState('charts');
   const [isSimulating, setIsSimulating] = useState(false);
-  const [pipelineStage, setPipelineStage] = useState(0);
   const [progressIter, setProgressIter] = useState(0);
   const [copiedCode, setCopiedCode] = useState(false);
-
-  // PDF Report Modal State
   const [reportModalOpen, setReportModalOpen] = useState(false);
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
   const [reportSnapshots, setReportSnapshots] = useState(null);
-
-  // MCP Chat & JSON-RPC Logs
   const [chatInput, setChatInput] = useState('');
   const [agentMessages, setAgentMessages] = useState([
-    {
-      role: 'assistant',
-      text: 'AeroFlow MCP Server ready. Describe any flight condition in plain English or toggle layers in the 3D wind tunnel to inspect Surface LIC streaklines, Cp contours, and streamlines.',
-      time: '12:55:00'
-    }
+    { role: 'assistant', text: 'AeroFlow ready. Upload your aircraft (STL, OBJ or PLY), then describe a flight condition in plain English or use the sliders. Every visualization is computed from your mesh: surface Cp, streamlines, tip vortices and the lift/drag distribution.', time: new Date().toLocaleTimeString() }
   ]);
   const [rpcHistory, setRpcHistory] = useState([]);
 
-  const customGeomSpec = useMemo(() => {
-    if (!customCadData) return null;
-    return {
-      id: 'custom_cad',
-      name: `Uploaded CAD (${customCadData.fileName})`,
-      subtitle: `${customCadData.format} · ${customCadData.triangles.toLocaleString()} Tris · ${customCadData.dims.lengthM}m × ${customCadData.dims.spanM}m`,
-      chord: customCadData.chord,
-      span: customCadData.span,
-      refArea: customCadData.refArea,
-      aspectRatio: customCadData.aspectRatio,
-      clAlpha: 4.95,
-      cd0: 0.0135,
-      oswaldE: 0.84,
-      critMach: 0.80,
-      stallAoa: 16.0
-    };
-  }, [customCadData]);
+  const an = model?.an || null;
+  const unitKey = units === 'auto' ? model?.guessedUnits || 'm' : units;
+  const metersPerUnit = model ? (model.rawMaxDim * UNIT_SCALE[unitKey]) / DISPLAY_SIZE : 1;
+  const sRefOverride = parseFloat(sRefInput) || 0;
+  const cRefOverride = parseFloat(cRefInput) || 0;
+  const cadFileName = model?.fileName || 'aircraft.stl';
 
   const aero = useMemo(
-    () =>
-      computeAerodynamicsAndMesh({
-        mach,
-        aoa,
-        sideslip,
-        altitude,
-        chord,
-        refArea,
-        targetYPlus,
-        prismLayers,
-        meshDensity,
-        geometryKey: geometry,
-        customGeomSpec
-      }),
-    [mach, aoa, sideslip, altitude, chord, refArea, targetYPlus, prismLayers, meshDensity, geometry, customGeomSpec]
+    () => computeFlightAero({ an, mach, aoa, sideslip, altitude, metersPerUnit, sRefOverride, cRefOverride, targetYPlus, prismLayers, meshDensity }),
+    [an, mach, aoa, sideslip, altitude, metersPerUnit, sRefOverride, cRefOverride, targetYPlus, prismLayers, meshDensity]
   );
 
-  // Generate Residual Convergence Curve Data
   const residualHistory = useMemo(() => {
     const count = isSimulating ? Math.max(10, progressIter) : iterations;
     const pts = [];
     for (let i = 1; i <= count; i += Math.max(1, Math.floor(iterations / 45))) {
       const t = i / iterations;
-      const shockOsc = mach > 0.82 && mach < 1.15 ? 0.22 * Math.sin(i * 0.35) : 0.05 * Math.sin(i * 0.5);
+      const osc = mach > 0.82 && mach < 1.15 ? 0.22 * Math.sin(i * 0.35) : 0.05 * Math.sin(i * 0.5);
       pts.push({
         iter: i,
-        Continuity: Number((-0.4 - 4.1 * (1 - Math.exp(-3.8 * t)) + shockOsc).toFixed(2)),
-        'X-Velocity': Number((-0.8 - 4.8 * (1 - Math.exp(-4.2 * t)) + shockOsc * 0.6).toFixed(2)),
-        Energy: Number((-1.1 - 5.1 * (1 - Math.exp(-4.5 * t)) + shockOsc * 0.5).toFixed(2)),
-        'k-omega': Number((-0.6 - 4.3 * (1 - Math.exp(-3.5 * t)) + shockOsc * 0.8).toFixed(2))
+        Continuity: +(-0.4 - 4.1 * (1 - Math.exp(-3.8 * t)) + osc).toFixed(2),
+        'X-Velocity': +(-0.8 - 4.8 * (1 - Math.exp(-4.2 * t)) + osc * 0.6).toFixed(2),
+        Energy: +(-1.1 - 5.1 * (1 - Math.exp(-4.5 * t)) + osc * 0.5).toFixed(2),
+        'k-omega': +(-0.6 - 4.3 * (1 - Math.exp(-3.5 * t)) + osc * 0.8).toFixed(2)
       });
     }
     return pts;
   }, [mach, iterations, isSimulating, progressIter]);
 
-  // Generate AoA Polar Curve Data (-4° to +22°)
-  const polarData = useMemo(() => {
+  const polarData = aero.hasModel ? aero.polar : [];
+  const spanwiseData = aero.hasModel ? aero.span : [];
+
+  // Chordwise ΔCp at three span stations (thin-airfoil shape fitted to VLM sectional cl)
+  const chordwiseData = useMemo(() => {
+    if (!an || !aero.hasModel) return [];
+    const a = (aoa * Math.PI) / 180;
+    const sa = Math.sin(a), ca = Math.cos(a);
+    const halfB = 0.5 * an.ref.b;
+    const pick = (eta) => {
+      const z = an.ref.zMid + eta * halfB;
+      const k = Math.max(0, Math.min(an.Ns - 1, Math.floor((z - an.zEdges[0]) / an.dz)));
+      const runs = an.runData[k];
+      if (!runs.length) return null;
+      return runs.reduce((p, q) => (Math.abs(sa * q.gA + ca * q.gC) > Math.abs(sa * p.gA + ca * p.gC) ? q : p));
+    };
+    const rs = [pick(0.2), pick(0.55), pick(0.88)];
     const pts = [];
-    for (let a = -4; a <= 22; a += 2) {
-      const sample = computeAerodynamicsAndMesh({
-        mach,
-        aoa: a,
-        sideslip,
-        altitude,
-        chord,
-        refArea,
-        targetYPlus,
-        prismLayers,
-        meshDensity,
-        geometryKey: geometry,
-        customGeomSpec
+    for (let i = 0; i <= 30; i++) {
+      const x = 0.015 + (0.985 * i) / 30;
+      const row = { xc: +x.toFixed(3) };
+      ['Root', 'Mid', 'Tip'].forEach((name, j) => {
+        const r = rs[j];
+        if (!r) return;
+        const v = aero.loadScale * (((2 * sa * r.clA) / Math.PI) * Math.sqrt((1 - x) / x) + ((8 * ca * r.clC) / Math.PI) * Math.sqrt(x * (1 - x)));
+        row[name] = +Math.max(-6, Math.min(6, v)).toFixed(3);
       });
-      pts.push({
-        aoa: a,
-        CL: Number(sample.CL.toFixed(3)),
-        CD: Number(sample.CD.toFixed(4)),
-        LD: Number(sample.LD.toFixed(2))
-      });
+      pts.push(row);
     }
     return pts;
-  }, [mach, sideslip, altitude, chord, refArea, targetYPlus, prismLayers, meshDensity, geometry, customGeomSpec]);
-
-  // ============================================================================
-  // 5. THREE.JS INTERACTIVE 3D WIND TUNNEL VIEWPORT REFS
-  // ============================================================================
-  const mountRef = useRef(null);
-  const sceneRef = useRef(null);
-  const rendererRef = useRef(null);
-  const aircraftGroupRef = useRef(null);
-  const modelProfileRef = useRef(null);
-  const gridHelperRef = useRef(null);
-  const streamlinesRef = useRef(null);
-  const vorticesRef = useRef(null);
-  const forceVectorsGroupRef = useRef(null);
-  const spanwiseLoadGroupRef = useRef(null);
-  const cameraSpherical = useRef({ radius: 7.4, theta: -0.72, phi: 0.98 });
-  const isDraggingRef = useRef(false);
-  const prevMouseRef = useRef({ x: 0, y: 0 });
-  const cameraRef = useRef(null);
-
-  // Generate Spanwise Lift cl(y) & Induced/Profile Drag cd(y) Distribution using ACTUAL model chord profile
-  const spanwiseData = useMemo(() => {
-    const pts = [];
-    const nStations = 21;
-    const prof = modelProfileRef.current;
-    for (let i = 0; i < nStations; i++) {
-      const eta = -1.0 + (2.0 * i) / (nStations - 1);
-      const absEta = Math.abs(eta);
-      const elliptical = Math.sqrt(Math.max(0, 1 - eta * eta));
-
-      let modelChordRatio = Math.max(0, 1 - 0.65 * absEta);
-      if (prof && prof.chordRatios) {
-        const iz = Math.max(
-          0,
-          Math.min(prof.nSpan - 1, Math.floor(((eta + 1) * 0.5) * (prof.nSpan - 1)))
-        );
-        modelChordRatio = prof.chordRatios[iz];
-      }
-
-      const sideslipAsym = 1 + (sideslip * 0.015) * eta;
-      const localCl = Math.max(
-        -0.5,
-        aero.CL * ((0.5 * elliptical + 0.5 * modelChordRatio) * 1.18) * sideslipAsym
-      );
-      const idealEllipticalCl = aero.CL * 1.273 * elliptical;
-      const tipVortexSpike = Math.pow(absEta, 4) * aero.cdInduced * 2.6;
-      const localCd =
-        aero.cdParasitic * (0.7 + 0.3 * modelChordRatio) +
-        aero.cdWave * modelChordRatio +
-        tipVortexSpike;
-
-      pts.push({
-        eta: Number(eta.toFixed(2)),
-        LocalCL: Number(localCl.toFixed(3)),
-        EllipticalCL: Number(idealEllipticalCl.toFixed(3)),
-        LocalCD: Number((localCd * 10).toFixed(3))
-      });
-    }
-    return pts;
-  }, [aero, sideslip, geometry, customCadData]);
-
-  // Generate Chordwise Cp(x/c) Upper & Lower Surface Pressure Distribution
-  const chordwiseCpData = useMemo(() => {
-    const pts = [];
-    const nPts = 25;
-    const aoaRad = (aoa * Math.PI) / 180;
-    const shockLoc = mach > 0.76 ? Math.min(0.72, 0.38 + (mach - 0.76) * 0.65) : -1;
-
-    for (let i = 0; i <= nPts; i++) {
-      const xc = i / nPts;
-      const suctionPeak = -1.35 * Math.sin(aoaRad * 3.2 + 0.18) * Math.exp(-xc * 5.5);
-      const camberRoof = -0.55 * Math.sin(Math.PI * Math.pow(xc, 0.65)) * (1 + mach * 0.45);
-      let shockWaveStep = 0;
-      if (shockLoc > 0) {
-        shockWaveStep = xc < shockLoc ? -0.45 * (mach - 0.74) : 0.25 * (mach - 0.74);
-      }
-      const cpUpper = Number(Math.max(-2.4, Math.min(0.4, suctionPeak + camberRoof + shockWaveStep + 0.15 * xc)).toFixed(3));
-      const stagPeak = 0.95 * Math.exp(-xc * 12.0);
-      const lowerBody = 0.22 * Math.sin(aoaRad * 2.5) * (1 - xc) - 0.12 * Math.sin(Math.PI * xc);
-      const cpLower = Number(Math.max(-0.8, Math.min(1.0, stagPeak + lowerBody)).toFixed(3));
-
-      pts.push({
-        xc: Number(xc.toFixed(2)),
-        UpperSuction: -cpUpper,
-        LowerSurface: -cpLower,
-        rawCpUpper: cpUpper,
-        rawCpLower: cpLower
-      });
-    }
-    return pts;
-  }, [mach, aoa]);
+  }, [an, aero, aoa]);
 
   const pyFluentScript = useMemo(
-    () =>
-      generatePyFluentMCPCode(
-        {
-          geometry,
-          cadFileName,
-          mach,
-          aoa,
-          sideslip,
-          altitude,
-          chord,
-          refArea,
-          targetYPlus,
-          prismLayers,
-          meshDensity,
-          turbulence,
-          iterations
-        },
-        aero
-      ),
-    [geometry, cadFileName, mach, aoa, sideslip, altitude, chord, refArea, targetYPlus, prismLayers, meshDensity, turbulence, iterations, aero]
+    () => generatePyFluentMCPCode(
+      { cadFileName, mach, aoa, sideslip, altitude, targetYPlus, prismLayers, meshDensity, turbulence, iterations },
+      aero,
+      { R: model?.R, unit: unitKey }
+    ),
+    [cadFileName, mach, aoa, sideslip, altitude, targetYPlus, prismLayers, meshDensity, turbulence, iterations, aero, model, unitKey]
   );
 
-  // Latest RPC payload
+  // Debounced JSON-RPC log (one entry per settled change, not per slider tick)
   useEffect(() => {
-    const newCall = {
-      timestamp: new Date().toLocaleTimeString(),
-      method: 'ansys_fluent_mcp.run_external_aero',
-      params: {
-        geometry_id: geometry,
-        cad_file: cadFileName,
-        mach_number: mach,
-        angle_of_attack_deg: aoa,
-        sideslip_deg: sideslip,
-        altitude_m: altitude,
-        solver: aero.solverType,
-        turbulence_closure: turbulence,
-        target_y_plus: targetYPlus,
-        computed_first_layer_um: Number(aero.firstLayerHeightUm.toFixed(2)),
-        estimated_poly_hexcore_cells: aero.totalCells,
-        flow_direction_vector: aero.flowVector
-      }
-    };
-    setRpcHistory((prev) => [newCall, ...prev.slice(0, 5)]);
-  }, [geometry, cadFileName, mach, aoa, sideslip, altitude, targetYPlus, turbulence, aero.solverType, aero.firstLayerHeightUm, aero.totalCells]);
+    const id = setTimeout(() => {
+      setRpcHistory((prev) => [{
+        timestamp: new Date().toLocaleTimeString(),
+        method: 'ansys_fluent_mcp.run_external_aero',
+        params: {
+          cad_file: cadFileName, mach_number: mach, angle_of_attack_deg: aoa, sideslip_deg: sideslip, altitude_m: altitude,
+          solver: aero.solverType, turbulence_closure: turbulence, target_y_plus: targetYPlus,
+          computed_first_layer_um: +aero.firstLayerHeightUm.toFixed(2), ref_area_m2: +aero.Sref.toFixed(4), ref_chord_m: +aero.cRef.toFixed(4),
+          estimated_poly_hexcore_cells: aero.totalCells
+        }
+      }, ...prev.slice(0, 5)]);
+    }, 500);
+    return () => clearTimeout(id);
+  }, [cadFileName, mach, aoa, sideslip, altitude, targetYPlus, turbulence, aero.solverType, aero.firstLayerHeightUm, aero.totalCells, aero.Sref, aero.cRef]);
 
-  // Live animation refs
-  const animParamsRef = useRef({
-    mach,
-    aoa,
-    sideslip,
-    showStreamlines,
-    showVortices,
-    showForceVectors,
-    showSpanwiseLoad,
-    showGrid,
-    aero
-  });
-  useEffect(() => {
-    animParamsRef.current = {
-      mach,
-      aoa,
-      sideslip,
-      showStreamlines,
-      showVortices,
-      showForceVectors,
-      showSpanwiseLoad,
-      showGrid,
-      aero
-    };
-  }, [mach, aoa, sideslip, showStreamlines, showVortices, showForceVectors, showSpanwiseLoad, showGrid, aero]);
+  // ==========================================================================
+  // 8. THREE.JS VIEWPORT
+  // ==========================================================================
+  const mountRef = useRef(null);
+  const T = useRef({});
+  const liveRef = useRef({});
+  const labelRefs = { lift: useRef(null), drag: useRef(null), res: useRef(null), wind: useRef(null) };
 
-  // Initialize Three.js Scene
+  liveRef.current = { aero, showForces, aoa, sideslip, an, mach, metersPerUnit, animateFlow };
+
   useEffect(() => {
     const container = mountRef.current;
-    if (!container) return;
+    if (!container) return undefined;
+    const t = T.current;
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x283142);
-    sceneRef.current = scene;
-
-    const camera = new THREE.PerspectiveCamera(
-      40,
-      container.clientWidth / Math.max(container.clientHeight, 1),
-      0.1,
-      200
-    );
-    cameraRef.current = camera;
-
-    const updateCameraPosition = () => {
-      const { radius, theta, phi } = cameraSpherical.current;
-      camera.position.x = radius * Math.sin(phi) * Math.cos(theta);
-      camera.position.y = radius * Math.cos(phi);
-      camera.position.z = radius * Math.sin(phi) * Math.sin(theta);
-      camera.lookAt(0.1, -0.1, 0);
-    };
-    updateCameraPosition();
-
-    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
-    renderer.setSize(container.clientWidth, container.clientHeight);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    container.innerHTML = '';
+    scene.background = new THREE.Color(0x1d2433);
+    const camera = new THREE.PerspectiveCamera(38, 1, 0.02, 400);
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.domElement.style.display = 'block';
+    renderer.domElement.style.width = '100%';
+    renderer.domElement.style.height = '100%';
+    renderer.domElement.style.touchAction = 'none';
     container.appendChild(renderer.domElement);
-    rendererRef.current = renderer;
 
-    // Studio Lighting
-    scene.add(new THREE.AmbientLight(0xffffff, 1.05));
-    const dirLight1 = new THREE.DirectionalLight(0xffffff, 1.55);
-    dirLight1.position.set(5, 11, 7);
-    scene.add(dirLight1);
-    const dirLight2 = new THREE.DirectionalLight(0x93c5fd, 0.85);
-    dirLight2.position.set(-8, -5, -6);
-    scene.add(dirLight2);
-    const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.55);
-    rimLight.position.set(0, 6, -10);
-    scene.add(rimLight);
+    scene.add(new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.9));
+    const key = new THREE.DirectionalLight(0xffffff, 0.9);
+    key.position.set(4, 8, 6);
+    scene.add(key);
 
-    // Optional Wind Tunnel Floor Grid
-    const gridHelper = new THREE.GridHelper(18, 24, 0x475569, 0x334155);
-    gridHelper.position.y = -2.1;
-    gridHelper.visible = false;
-    scene.add(gridHelper);
-    gridHelperRef.current = gridHelper;
+    const grid = new THREE.GridHelper(30, 60, 0x475569, 0x2c3648);
+    grid.visible = false;
+    scene.add(grid);
 
-    // Dense Wing-Hugging Multi-Color 3D Streamlines
-    const streamlinesGroup = new THREE.Group();
-    const numSpanSeeds = 56;
-    const ptsPerLine = 68;
-    for (let i = 0; i < numSpanSeeds; i++) {
-      const zFrac = -1 + (2 * i) / (numSpanSeeds - 1);
-      const zBase = zFrac * 4.05;
-      for (const layerRow of [-0.6, 0.2, 0.9]) {
-        const lineGeom = new THREE.BufferGeometry();
-        const positions = new Float32Array(ptsPerLine * 3);
-        const colors = new Float32Array(ptsPerLine * 3);
-        lineGeom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-        lineGeom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    const bodyGroup = new THREE.Group();
+    scene.add(bodyGroup);
 
-        const lineMat = new THREE.LineBasicMaterial({
-          vertexColors: true,
-          transparent: true,
-          opacity: 0.88
-        });
-        const line = new THREE.Line(lineGeom, lineMat);
-        line.userData = { zBase, layerRow, phaseOffset: (i * 0.25) % 6.28 };
-        streamlinesGroup.add(line);
-      }
+    // Streamlines & tip vortices (geometry filled later)
+    const mkLineMat = (kind) => new THREE.ShaderMaterial({
+      vertexShader: STREAM_VERT,
+      fragmentShader: STREAM_FRAG,
+      uniforms: { uTime: { value: 0 }, uRange: { value: new THREE.Vector2(0.6, 1.3) }, uKind: { value: kind }, uOpacity: { value: kind ? 0.95 : 0.75 }, uAnimate: { value: 1 } },
+      transparent: true,
+      depthWrite: false
+    });
+    const streamLines = new THREE.LineSegments(new THREE.BufferGeometry(), mkLineMat(0));
+    const vortexLines = new THREE.LineSegments(new THREE.BufferGeometry(), mkLineMat(1));
+    streamLines.frustumCulled = false;
+    vortexLines.frustumCulled = false;
+    bodyGroup.add(streamLines, vortexLines);
+
+    // Lift-distribution ribbon (body frame)
+    const NS = 40;
+    const ribbonGeom = new THREE.BufferGeometry();
+    ribbonGeom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(NS * 2 * 3), 3));
+    ribbonGeom.setAttribute('color', new THREE.BufferAttribute(new Float32Array(NS * 2 * 3), 3));
+    const ribbonIdx = [];
+    for (let k = 0; k < NS - 1; k++) { const a = 2 * k; ribbonIdx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+    ribbonGeom.setIndex(ribbonIdx);
+    const ribbon = new THREE.Mesh(ribbonGeom, new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.42, side: THREE.DoubleSide, depthWrite: false }));
+    const ribbonTop = new THREE.Line(new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array(NS * 3), 3)), new THREE.LineBasicMaterial({ color: 0x34d399 }));
+    const ellipse = new THREE.Line(new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array(NS * 3), 3)), new THREE.LineDashedMaterial({ color: 0xe2e8f0, dashSize: 0.06, gapSize: 0.05, transparent: true, opacity: 0.8 }));
+    const ribs = new THREE.LineSegments(new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array(NS * 6), 3)), new THREE.LineBasicMaterial({ color: 0x10b981, transparent: true, opacity: 0.55 }));
+    const liftGroup = new THREE.Group();
+    [ribbon, ribbonTop, ellipse, ribs].forEach((o) => { o.frustumCulled = false; });
+    liftGroup.add(ribbon, ribbonTop, ellipse, ribs);
+    liftGroup.visible = false;
+    bodyGroup.add(liftGroup);
+
+    // Drag distribution: per-station drag arrows + Trefftz-plane downwash arrows
+    const dragGroup = new THREE.Group();
+    const dragArrows = [], downArrows = [];
+    for (let k = 0; k < NS; k++) {
+      const da = makeArrow(0xf59e0b, 0.008);
+      const wa = makeArrow(0xf43f5e, 0.007);
+      dragArrows.push(da); downArrows.push(wa);
+      dragGroup.add(da, wa);
     }
-    scene.add(streamlinesGroup);
-    streamlinesRef.current = streamlinesGroup;
+    dragGroup.visible = false;
+    bodyGroup.add(dragGroup);
 
-    // Optional Wingtip Vortex Helical Ribbons
-    const vorticesGroup = new THREE.Group();
-    const numStrandsPerTip = 6;
-    const vortexPtsCount = 72;
-    for (const side of [-1, 1]) {
-      for (let strand = 0; strand < numStrandsPerTip; strand++) {
-        const vGeom = new THREE.BufferGeometry();
-        vGeom.setAttribute(
-          'position',
-          new THREE.BufferAttribute(new Float32Array(vortexPtsCount * 3), 3)
-        );
-        const vMat = new THREE.LineBasicMaterial({
-          color: strand % 2 === 0 ? 0x06b6d4 : 0x10b981,
-          transparent: true,
-          opacity: 0.85
-        });
-        const vLine = new THREE.Line(vGeom, vMat);
-        vLine.userData = { side, strand, strandPhase: (strand * Math.PI) / 3 };
-        vorticesGroup.add(vLine);
-      }
-    }
-    vorticesGroup.visible = false;
-    scene.add(vorticesGroup);
-    vorticesRef.current = vorticesGroup;
-
-    // Clean 3D Force Vectors (Lift, Drag, Resultant)
+    // Integrated force arrows (world frame: lift ⟂ wind, drag ∥ wind)
     const forceGroup = new THREE.Group();
-    const createCleanVector = (hexColor) => {
-      const vec = new THREE.Group();
-      const mat = new THREE.MeshStandardMaterial({
-        color: hexColor,
-        emissive: hexColor,
-        emissiveIntensity: 0.45,
-        roughness: 0.25
-      });
-      const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 1.0, 18), mat);
-      shaft.position.y = 0.5;
-      const head = new THREE.Mesh(new THREE.ConeGeometry(0.095, 0.26, 20), mat);
-      head.position.y = 1.12;
-      vec.add(shaft, head);
-      return vec;
-    };
-
-    const cpHub = new THREE.Mesh(
-      new THREE.SphereGeometry(0.09, 20, 20),
-      new THREE.MeshBasicMaterial({ color: 0xffffff })
-    );
-    forceGroup.add(cpHub);
-
-    const liftVector = createCleanVector(0x10b981);
-    const dragVector = createCleanVector(0xf59e0b);
-    dragVector.rotation.z = -Math.PI / 2;
-    const resultantVector = createCleanVector(0x38bdf8);
-
-    forceGroup.add(liftVector, dragVector, resultantVector);
-    forceGroup.userData = { liftVector, dragVector, resultantVector };
+    const liftArrow = makeArrow(0x10b981, 0.035);
+    const dragArrow = makeArrow(0xf59e0b, 0.035);
+    const resArrow = makeArrow(0x38bdf8, 0.022);
+    const hub = new THREE.Mesh(new THREE.SphereGeometry(0.06, 20, 16), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+    forceGroup.add(liftArrow, dragArrow, resArrow, hub);
     forceGroup.visible = false;
     scene.add(forceGroup);
-    forceVectorsGroupRef.current = forceGroup;
 
-    // Optional 3D Spanwise Lift & Drag Curtain
-    const spanLoadGroup = new THREE.Group();
-    const numSpanRibs = 25;
-    const liftRibs = [];
-    const dragRibs = [];
-    const ribMatLift = new THREE.MeshBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.78 });
-    const ribMatDrag = new THREE.MeshBasicMaterial({ color: 0xf43f5e, transparent: true, opacity: 0.78 });
+    // Freestream indicator
+    const windArrow = makeArrow(0x94a3b8, 0.02);
+    scene.add(windArrow);
 
-    for (let i = 0; i < numSpanRibs; i++) {
-      const eta = -1 + (2 * i) / (numSpanRibs - 1);
-      const z = eta * 3.75;
-      const lRib = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 1.0, 8), ribMatLift);
-      lRib.geometry.translate(0, 0.5, 0);
-      lRib.position.set(0.1, 0.05, z);
-      lRib.userData = { eta };
-      spanLoadGroup.add(lRib);
-      liftRibs.push(lRib);
+    Object.assign(t, { scene, camera, renderer, grid, bodyGroup, streamLines, vortexLines, liftGroup, ribbon, ribbonTop, ellipse, ribs, dragGroup, dragArrows, downArrows, forceGroup, liftArrow, dragArrow, resArrow, hub, windArrow });
 
-      const dRib = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 1.0, 8), ribMatDrag);
-      dRib.geometry.rotateZ(-Math.PI / 2);
-      dRib.geometry.translate(0.5, 0, 0);
-      dRib.position.set(0.55, 0.0, z);
-      dRib.userData = { eta };
-      spanLoadGroup.add(dRib);
-      dragRibs.push(dRib);
-    }
-
-    const envCurveGeom = new THREE.BufferGeometry();
-    envCurveGeom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(numSpanRibs * 3), 3));
-    const liftEnvelopeLine = new THREE.Line(
-      envCurveGeom,
-      new THREE.LineBasicMaterial({ color: 0x10b981, linewidth: 2 })
-    );
-    spanLoadGroup.add(liftEnvelopeLine);
-    spanLoadGroup.userData = { liftRibs, dragRibs, liftEnvelopeLine };
-    spanLoadGroup.visible = false;
-    scene.add(spanLoadGroup);
-    spanwiseLoadGroupRef.current = spanLoadGroup;
-
-    // Mouse / Touch Camera Controls
-    const domElem = renderer.domElement;
-    const onPointerDown = (e) => {
-      isDraggingRef.current = true;
-      prevMouseRef.current = { x: e.clientX, y: e.clientY };
-    };
-    const onPointerMove = (e) => {
-      if (!isDraggingRef.current) return;
-      const dx = e.clientX - prevMouseRef.current.x;
-      const dy = e.clientY - prevMouseRef.current.y;
-      prevMouseRef.current = { x: e.clientX, y: e.clientY };
-      cameraSpherical.current.theta += dx * 0.008;
-      cameraSpherical.current.phi = Math.max(
-        0.18,
-        Math.min(Math.PI - 0.18, cameraSpherical.current.phi - dy * 0.008)
+    // ---- orbit / pan / zoom controls ------------------------------------------
+    const orbit = { target: new THREE.Vector3(0, 0, 0), radius: 8, theta: -0.9, phi: 1.05 };
+    t.orbit = orbit;
+    const applyCamera = () => {
+      const { target, radius, theta, phi } = orbit;
+      camera.position.set(
+        target.x + radius * Math.sin(phi) * Math.cos(theta),
+        target.y + radius * Math.cos(phi),
+        target.z + radius * Math.sin(phi) * Math.sin(theta)
       );
-      updateCameraPosition();
+      camera.near = Math.max(0.01, radius / 200);
+      camera.far = radius * 60 + 50;
+      camera.updateProjectionMatrix();
+      camera.lookAt(target);
     };
-    const onPointerUp = () => {
-      isDraggingRef.current = false;
+    t.applyCamera = applyCamera;
+    applyCamera();
+
+    const dom = renderer.domElement;
+    let drag = null;
+    const onDown = (e) => {
+      dom.setPointerCapture?.(e.pointerId);
+      drag = { x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey || e.button === 1 };
     };
+    const onMove = (e) => {
+      if (!drag) return;
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      drag.x = e.clientX; drag.y = e.clientY;
+      if (drag.pan) {
+        const s = (orbit.radius * 2 * Math.tan((camera.fov * Math.PI) / 360)) / Math.max(dom.clientHeight, 1);
+        const right = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 0);
+        const up = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 1);
+        orbit.target.addScaledVector(right, -dx * s).addScaledVector(up, dy * s);
+      } else {
+        orbit.theta += dx * 0.007;
+        orbit.phi = Math.max(0.05, Math.min(Math.PI - 0.05, orbit.phi - dy * 0.007));
+      }
+      applyCamera();
+    };
+    const onUp = (e) => { drag = null; dom.releasePointerCapture?.(e.pointerId); };
     const onWheel = (e) => {
       e.preventDefault();
-      cameraSpherical.current.radius = Math.max(
-        3.2,
-        Math.min(18.0, cameraSpherical.current.radius + e.deltaY * 0.005)
-      );
-      updateCameraPosition();
+      orbit.radius = Math.max(0.6, Math.min(80, orbit.radius * Math.exp(e.deltaY * 0.0012)));
+      applyCamera();
     };
+    const onCtx = (e) => e.preventDefault();
+    dom.addEventListener('pointerdown', onDown);
+    dom.addEventListener('pointermove', onMove);
+    dom.addEventListener('pointerup', onUp);
+    dom.addEventListener('pointercancel', onUp);
+    dom.addEventListener('wheel', onWheel, { passive: false });
+    dom.addEventListener('contextmenu', onCtx);
 
-    domElem.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', onPointerUp);
-    domElem.addEventListener('wheel', onWheel, { passive: false });
-
-    const onResize = () => {
-      if (!container) return;
-      camera.aspect = container.clientWidth / Math.max(container.clientHeight, 1);
+    const resize = () => {
+      const w = Math.max(container.clientWidth, 1), h = Math.max(container.clientHeight, 1);
+      renderer.setSize(w, h, false);
+      camera.aspect = w / h;
       camera.updateProjectionMatrix();
-      renderer.setSize(container.clientWidth, container.clientHeight);
     };
-    window.addEventListener('resize', onResize);
+    resize();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(resize) : null;
+    if (ro) ro.observe(container);
+    window.addEventListener('resize', resize);
 
-    // Animation Loop
-    let reqId;
-    let clock = 0;
-    const animate = () => {
-      reqId = requestAnimationFrame(animate);
-      const {
-        mach: m,
-        aoa: a,
-        sideslip: b,
-        showStreamlines: sStream,
-        showVortices: sVort,
-        showForceVectors: sForces,
-        showSpanwiseLoad: sSpanLoad,
-        showGrid: sGrid,
-        aero: liveAero
-      } = animParamsRef.current;
-
-      clock += 0.025 * Math.max(0.3, m);
-      const alphaRad = (a * Math.PI) / 180;
-      const betaRad = (b * Math.PI) / 180;
-
-      if (gridHelperRef.current) {
-        gridHelperRef.current.visible = sGrid;
-      }
-
-      if (aircraftGroupRef.current) {
-        aircraftGroupRef.current.rotation.z = alphaRad;
-        aircraftGroupRef.current.rotation.y = -betaRad;
-      }
-
-      const prof = modelProfileRef.current;
-
-      // Update wing-hugging, multi-colored 3D streamlines using the ACTIVE model's 3D spatial profile
-      if (streamlinesRef.current && prof) {
-        streamlinesRef.current.visible = sStream;
-        if (sStream) {
-          streamlinesRef.current.rotation.z = alphaRad;
-          streamlinesRef.current.rotation.y = -betaRad;
-
-          const activeHalfSpan = prof.halfSpan;
-
-          streamlinesRef.current.children.forEach((line) => {
-            const posAttr = line.geometry.attributes.position;
-            const colAttr = line.geometry.attributes.color;
-            const { zBase, layerRow, phaseOffset } = line.userData;
-
-            const zSeed = (zBase / 4.05) * (activeHalfSpan * 0.98);
-            const absZ = Math.abs(zSeed);
-            const spanRatio = Math.min(1.0, absZ / activeHalfSpan);
-
-            const leInfo = sampleModelProfile(prof, zSeed, 0);
-            const xLE = leInfo.xLE;
-            const localChord = leInfo.chord;
-
-            const isUpperStream = layerRow >= -0.2;
-            const layerClearance = 0.032 + Math.abs(layerRow) * 0.042;
-
-            for (let j = 0; j < ptsPerLine; j++) {
-              const s = j / (ptsPerLine - 1);
-              const x = xLE - 1.15 + s * (localChord + 3.8);
-              const station = sampleModelProfile(prof, zSeed, x);
-              const xc = station.xc;
-
-              let yContour;
-              let zContour = zSeed + Math.sin(betaRad) * (x - xLE) * 0.16;
-              let localSpeedNorm = 0.22;
-
-              if (xc >= -0.06 && xc <= 1.04) {
-                const chordEnv = Math.sin(Math.PI * Math.max(0, Math.min(1, (xc + 0.06) / 1.1)));
-                if (isUpperStream) {
-                  yContour =
-                    station.yTop +
-                    layerClearance +
-                    Math.max(0, a) * 0.005 * chordEnv * localChord;
-                } else {
-                  yContour = station.yBot - layerClearance;
-                }
-                zContour += Math.sign(zSeed) * chordEnv * 0.05 * spanRatio;
-
-                const leAccel = Math.exp(-Math.pow((xc - 0.14) / 0.2, 2));
-                const camberBoost = isUpperStream ? 0.56 * leAccel + Math.max(0, a) * 0.016 : 0.22 * leAccel;
-                localSpeedNorm = 0.24 + camberBoost;
-              } else if (xc > 1.04) {
-                const aftDist = (xc - 1.04) * localChord;
-                const teStation = sampleModelProfile(prof, zSeed, station.xTE);
-                const yStart = isUpperStream
-                  ? teStation.yTop + layerClearance
-                  : teStation.yBot - layerClearance;
-                const downwash = -Math.sin(alphaRad) * aftDist * 0.38;
-
-                if (spanRatio > 0.86) {
-                  const swirlSpeed = 3.2 + Math.abs(liveAero?.CL || 0.5) * 2.2;
-                  const swirlAngle = aftDist * swirlSpeed + phaseOffset;
-                  const swirlRad = 0.025 + aftDist * 0.055;
-                  yContour = teStation.yMid + downwash + Math.sin(swirlAngle) * swirlRad;
-                  zContour = zSeed + Math.cos(swirlAngle) * swirlRad;
-                  localSpeedNorm = 0.18 + 0.32 * Math.exp(-aftDist * 0.45);
-                } else {
-                  yContour =
-                    yStart +
-                    downwash +
-                    Math.sin(aftDist * 2.4 - clock + phaseOffset) * 0.014;
-                  localSpeedNorm = 0.22 * Math.exp(-aftDist * 0.2) + 0.14;
-                }
-              } else {
-                const distAhead = (-0.06 - xc) * localChord;
-                const leStation = sampleModelProfile(prof, zSeed, station.xLE);
-                const yTarget = isUpperStream
-                  ? leStation.yTop + layerClearance
-                  : leStation.yBot - layerClearance;
-                const upwashOffset = -Math.sin(alphaRad) * Math.min(1.2, distAhead) * 0.32;
-                yContour = yTarget + upwashOffset;
-                localSpeedNorm = 0.2 + 0.08 * Math.exp(-distAhead * 2.0);
-              }
-
-              posAttr.setXYZ(j, x, yContour, zContour);
-              const c = createCpColor(localSpeedNorm);
-              colAttr.setXYZ(j, c.r, c.g, c.b);
-            }
-            posAttr.needsUpdate = true;
-            colAttr.needsUpdate = true;
-          });
-        }
-      }
-
-      // Update Clean 3D Force Vectors anchored at the active model's Center of Pressure
-      if (forceVectorsGroupRef.current && liveAero && prof) {
-        forceVectorsGroupRef.current.visible = sForces;
-        if (sForces) {
-          const { liftVector, dragVector, resultantVector } = forceVectorsGroupRef.current.userData;
-          const rootStation = sampleModelProfile(prof, 0, 0);
-          const xCpWorld = rootStation.xLE + liveAero.xCpFraction * rootStation.chord;
-          const cpStation = sampleModelProfile(prof, 0, xCpWorld);
-          forceVectorsGroupRef.current.position.set(xCpWorld, cpStation.yTop + 0.06, 0);
-
-          const liftSign = liveAero.CL >= 0 ? 1 : -1;
-          const liftScale = Math.max(0.35, Math.min(3.0, Math.abs(liveAero.CL) * 1.65));
-          liftVector.scale.set(1, liftSign * liftScale, 1);
-
-          const dragScale = Math.max(0.4, Math.min(2.8, liveAero.CD * 16.0));
-          dragVector.scale.set(1, dragScale, 1);
-
-          const resAngleFromVertical = Math.atan2(dragScale, liftSign * liftScale);
-          const resMag = Math.min(3.2, Math.sqrt(liftScale * liftScale + dragScale * dragScale));
-          resultantVector.rotation.z = -resAngleFromVertical;
-          resultantVector.scale.set(1, resMag, 1);
-        }
-      }
-
-      // Update Spanwise Load Curtain directly along the active model's quarter-chord line
-      if (spanwiseLoadGroupRef.current && liveAero && prof) {
-        spanwiseLoadGroupRef.current.visible = sSpanLoad;
-        if (sSpanLoad) {
-          spanwiseLoadGroupRef.current.rotation.z = alphaRad;
-          spanwiseLoadGroupRef.current.rotation.y = -betaRad;
-
-          const { liftRibs, dragRibs, liftEnvelopeLine } = spanwiseLoadGroupRef.current.userData;
-          const envPositions = liftEnvelopeLine.geometry.attributes.position;
-
-          for (let i = 0; i < liftRibs.length; i++) {
-            const rib = liftRibs[i];
-            const dRib = dragRibs[i];
-            const eta = rib.userData.eta;
-            const absEta = Math.abs(eta);
-            const zWorld = eta * (prof.halfSpan * 0.96);
-
-            const st = sampleModelProfile(prof, zWorld, 0);
-            const xQuarterChord = st.xLE + 0.25 * st.chord;
-            const stQC = sampleModelProfile(prof, zWorld, xQuarterChord);
-
-            rib.position.set(xQuarterChord, stQC.yTop + 0.02, zWorld);
-            dRib.position.set(st.xTE, stQC.yMid, zWorld);
-
-            const elliptical = Math.sqrt(Math.max(0, 1 - eta * eta));
-            const localClHeight = Math.max(
-              0.08,
-              Math.abs(liveAero.CL) * (0.5 * elliptical + 0.5 * st.chordRatio) * 1.55
-            );
-            rib.scale.set(1, (liveAero.CL >= 0 ? 1 : -1) * localClHeight, 1);
-
-            const tipVortex = Math.pow(absEta, 3.5) * liveAero.cdInduced * 25.0;
-            const baseDrag = (liveAero.cdParasitic + liveAero.cdWave) * 12.0 * st.chordRatio;
-            const localDragLength = Math.max(0.15, Math.min(2.4, baseDrag + tipVortex));
-            dRib.scale.set(localDragLength, 1, 1);
-
-            envPositions.setXYZ(
-              i,
-              rib.position.x,
-              rib.position.y + (liveAero.CL >= 0 ? 1 : -1) * localClHeight,
-              rib.position.z
-            );
-          }
-          envPositions.needsUpdate = true;
-        }
-      }
-
-      // Update Wingtip Vortex Helices anchored at the active model's exact left & right wingtips
-      if (vorticesRef.current && prof) {
-        vorticesRef.current.visible = sVort;
-        if (sVort) {
-          vorticesRef.current.rotation.z = alphaRad;
-          vorticesRef.current.rotation.y = -betaRad;
-
-          const clMag = Math.max(0.15, Math.abs(liveAero?.CL || 0.5));
-          vorticesRef.current.children.forEach((vLine) => {
-            const { side, strandPhase } = vLine.userData;
-            const tipOrigin = side > 0 ? prof.rightTipPos : prof.leftTipPos;
-            const posAttr = vLine.geometry.attributes.position;
-            const count = posAttr.count;
-
-            for (let j = 0; j < count; j++) {
-              const t = j / (count - 1);
-              const aftX = tipOrigin.x + t * 5.2;
-              const radius = (0.02 + t * 0.24) * Math.min(1.5, 0.55 + clMag * 0.65);
-              const angle = strandPhase - clock * 1.8 + side * t * (16.0 + clMag * 8.0);
-              const downwashY = -Math.sin(alphaRad) * (aftX - tipOrigin.x) * 0.35;
-              posAttr.setXYZ(
-                j,
-                aftX,
-                tipOrigin.y + downwashY + Math.sin(angle) * radius,
-                tipOrigin.z + Math.cos(angle) * radius
-              );
-            }
-            posAttr.needsUpdate = true;
-          });
-        }
-      }
-
+    // ---- render loop ------------------------------------------------------------
+    const tmp = new THREE.Vector3();
+    const placeLabel = (ref, worldPos, visible) => {
+      const el = ref.current;
+      if (!el) return;
+      if (!visible) { el.style.display = 'none'; return; }
+      tmp.copy(worldPos).project(camera);
+      if (tmp.z > 1 || tmp.z < -1) { el.style.display = 'none'; return; }
+      const x = (tmp.x * 0.5 + 0.5) * container.clientWidth, y = (-tmp.y * 0.5 + 0.5) * container.clientHeight;
+      el.style.display = 'block';
+      el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, -120%)`;
+    };
+    let raf;
+    const clock0 = performance.now();
+    const loop = () => {
+      raf = requestAnimationFrame(loop);
+      const L = liveRef.current;
+      const time = (performance.now() - clock0) / 1000;
+      streamLines.material.uniforms.uTime.value = time;
+      vortexLines.material.uniforms.uTime.value = time;
+      streamLines.material.uniforms.uAnimate.value = L.animateFlow ? 1 : 0;
+      vortexLines.material.uniforms.uAnimate.value = L.animateFlow ? 1 : 0;
       renderer.render(scene, camera);
+      const fv = forceGroup.visible && L.an;
+      placeLabel(labelRefs.lift, t.liftTip || tmp.set(0, 0, 0), fv && t.liftTip);
+      placeLabel(labelRefs.drag, t.dragTip || tmp.set(0, 0, 0), fv && t.dragTip);
+      placeLabel(labelRefs.res, t.resTip || tmp.set(0, 0, 0), fv && t.resTip);
+      placeLabel(labelRefs.wind, t.windTip || tmp.set(0, 0, 0), !!t.windTip && !!L.an);
     };
-    animate();
+    loop();
 
     return () => {
-      cancelAnimationFrame(reqId);
-      domElem.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', onPointerUp);
-      domElem.removeEventListener('wheel', onWheel);
-      window.removeEventListener('resize', onResize);
+      cancelAnimationFrame(raf);
+      if (ro) ro.disconnect();
+      window.removeEventListener('resize', resize);
+      dom.removeEventListener('pointerdown', onDown);
+      dom.removeEventListener('pointermove', onMove);
+      dom.removeEventListener('pointerup', onUp);
+      dom.removeEventListener('pointercancel', onUp);
+      dom.removeEventListener('wheel', onWheel);
+      dom.removeEventListener('contextmenu', onCtx);
+      disposeObject(scene);
+      if (t.loadTex) t.loadTex.dispose();
       renderer.dispose();
+      if (dom.parentNode) dom.parentNode.removeChild(dom);
+      T.current = {};
     };
   }, []);
 
-  // Rebuild or re-color 3D aircraft when geometry preset or uploaded custom CAD changes
+  const fitCamera = useCallback((preset = 'iso') => {
+    const t = T.current;
+    if (!t.orbit) return;
+    const bb = an?.bbox;
+    const r = bb ? 0.5 * Math.hypot(bb.size[0], bb.size[1], bb.size[2]) : DISPLAY_SIZE * 0.6;
+    const dist = (r / Math.sin(((t.camera.fov * Math.PI) / 180) / 2)) * 1.05;
+    t.orbit.target.set(0, 0, 0);
+    t.orbit.radius = dist;
+    if (preset === 'iso') { t.orbit.theta = -2.25; t.orbit.phi = 1.05; }
+    if (preset === 'side') { t.orbit.theta = Math.PI / 2; t.orbit.phi = Math.PI / 2; }
+    if (preset === 'front') { t.orbit.theta = Math.PI; t.orbit.phi = Math.PI / 2 - 0.05; }
+    if (preset === 'top') { t.orbit.theta = Math.PI / 2; t.orbit.phi = 0.02; }
+    if (preset === 'rear') { t.orbit.theta = 0.0; t.orbit.phi = 1.25; }
+    t.applyCamera();
+  }, [an]);
+
+  // ---- rebuild the aircraft mesh when a model is (re)loaded ---------------------
   useEffect(() => {
-    const scene = sceneRef.current;
-    if (!scene) return;
-
-    if (aircraftGroupRef.current) {
-      scene.remove(aircraftGroupRef.current);
+    const t = T.current;
+    if (!t.bodyGroup) return;
+    if (t.aircraft) {
+      t.bodyGroup.remove(t.aircraft);
+      disposeObject(t.aircraft);
+      t.aircraft = null;
     }
+    if (t.loadTex) { t.loadTex.dispose(); t.loadTex = null; }
+    if (!model) return;
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.BufferAttribute(model.positions, 3));
+    geom.setAttribute('normal', new THREE.BufferAttribute(model.normals, 3, true));
+    geom.setAttribute('bary', new THREE.BufferAttribute(model.bary, 3, true));
+    geom.computeBoundingSphere();
 
-    let newAircraft;
-    if (geometry === 'custom_cad' && customCadData?.bufferGeometry) {
-      newAircraft = new THREE.Group();
-      const cadMat = new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        roughness: 0.34,
-        metalness: 0.16,
-        side: THREE.DoubleSide
-      });
-      const cadMesh = new THREE.Mesh(customCadData.bufferGeometry.clone(), cadMat);
-      newAircraft.add(cadMesh);
-    } else {
-      newAircraft = buildProceduralAircraft(geometry);
-    }
+    const lt = model.loadTex;
+    const tex = new THREE.DataTexture(lt.data, lt.res, lt.res, THREE.RGBAFormat);
+    tex.magFilter = THREE.LinearFilter;
+    tex.minFilter = THREE.LinearFilter;
+    tex.needsUpdate = true;
+    t.loadTex = tex;
 
-    const profile = extractModelSpatialProfile(newAircraft);
-    modelProfileRef.current = profile;
+    const mat = new THREE.ShaderMaterial({
+      vertexShader: AIRCRAFT_VERT,
+      fragmentShader: AIRCRAFT_FRAG,
+      side: THREE.DoubleSide,
+      extensions: { derivatives: true },
+      uniforms: {
+        uMode: { value: 0 }, uVinf: { value: new THREE.Vector3(1, 0, 0) }, uSinA: { value: 0 }, uCosA: { value: 1 }, uLoad: { value: 1 },
+        uLoadTex: { value: tex }, uTexBox: { value: new THREE.Vector4(...lt.box) }, uLoadScales: { value: new THREE.Vector2(lt.scaleA, lt.scaleC) },
+        uHasLoad: { value: 1 }, uPG: { value: 1 }, uCpVac: { value: -50 }, uCpStag: { value: 1 }, uCpMin: { value: -1.5 }, uCpMax: { value: 1 },
+        uStall: { value: 0 }, uOil: { value: 0.6 }, uReC: { value: 1e6 },
+        uXBody: { value: new THREE.Vector2(model.an.bbox.min[0], 1 / Math.max(model.an.length, 1e-6)) }
+      }
+    });
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.frustumCulled = false;
+    t.bodyGroup.add(mesh);
+    t.aircraft = mesh;
 
-    applyAircraftVertexCpColors(newAircraft, mach, aoa, sideslip, viewMode, profile);
-    scene.add(newAircraft);
-    aircraftGroupRef.current = newAircraft;
-  }, [geometry, customCadData]);
+    const bb = model.an.bbox;
+    t.grid.position.y = bb.min[1] - 0.35 * Math.max(...bb.size);
+    const wl = 0.35 * DISPLAY_SIZE;
+    const wOrigin = new THREE.Vector3(bb.min[0] - 0.35 * DISPLAY_SIZE - wl, bb.max[1] + 0.25 * DISPLAY_SIZE, 0);
+    setArrow(t.windArrow, wOrigin, new THREE.Vector3(1, 0, 0), wl);
+    t.windTip = wOrigin.clone().add(new THREE.Vector3(wl * 0.5, 0, 0));
+    fitCamera('iso');
+  }, [model]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // ---- live uniforms, attitude, lift/drag overlays ---------------------------------
   useEffect(() => {
-    if (aircraftGroupRef.current) {
-      applyAircraftVertexCpColors(
-        aircraftGroupRef.current,
-        mach,
-        aoa,
-        sideslip,
-        viewMode,
-        modelProfileRef.current
-      );
-    }
-  }, [mach, aoa, sideslip, viewMode]);
+    const t = T.current;
+    if (!t.bodyGroup) return;
+    const a = (aoa * Math.PI) / 180, b = (sideslip * Math.PI) / 180;
+    t.bodyGroup.rotation.set(0, b, -a);
+    t.bodyGroup.updateMatrixWorld(true);
+    t.grid.visible = showGrid;
+    const Vb = new THREE.Vector3(Math.cos(a) * Math.cos(b), Math.sin(a) * Math.cos(b), Math.sin(b));
+    const liftB = new THREE.Vector3(-Math.sin(a), Math.cos(a), 0);
 
-  const handleRotateCustomCad = (axis) => {
-    if (!customCadData?.bufferGeometry) return;
-    const rotatedGeom = customCadData.bufferGeometry.clone();
-    if (axis === 'x') rotatedGeom.rotateX(Math.PI / 2);
-    else if (axis === 'y') rotatedGeom.rotateY(Math.PI / 2);
-    else if (axis === 'z') rotatedGeom.rotateZ(Math.PI / 2);
-    rotatedGeom.computeVertexNormals();
-    rotatedGeom.computeBoundingBox();
-    setCustomCadData({ ...customCadData, bufferGeometry: rotatedGeom });
+    if (t.aircraft) {
+      const u = t.aircraft.material.uniforms;
+      u.uMode.value = { cp: 0, cf: 1, cad: 2, mesh: 3 }[viewMode] ?? 0;
+      u.uVinf.value.copy(Vb);
+      u.uSinA.value = Math.sin(a);
+      u.uCosA.value = Math.cos(a);
+      u.uLoad.value = aero.loadScale || 1;
+      const M = Math.max(mach, 0.02);
+      u.uPG.value = 1 / Math.sqrt(Math.max(Math.abs(1 - M * M), 0.12));
+      u.uCpVac.value = -2 / (1.4 * M * M);
+      u.uCpStag.value = M > 0.05 ? (Math.pow(1 + 0.2 * M * M, 3.5) - 1) / (0.7 * M * M) : 1;
+      u.uCpMax.value = u.uCpStag.value;
+      u.uCpMin.value = -Math.min(4, Math.max(1.2, 0.9 + 1.4 * Math.abs(aero.CL || 0) * u.uPG.value));
+      u.uStall.value = Math.min(1, aero.stallSigma || 0);
+      u.uOil.value = showOil ? 0.65 : 0;
+      u.uReC.value = aero.reynolds;
+    }
+    if (!an || !aero.hasModel) {
+      t.forceGroup.visible = false;
+      t.liftGroup.visible = false;
+      t.dragGroup.visible = false;
+      return;
+    }
+
+    const anchors = stationAnchors(an, aoa);
+    const G = aero.stationG;
+    const W = aero.stationW;
+    const kfix = (0.6 * an.ref.b * an.ref.b) / an.ref.S; // ribbon height per unit circulation
+    const halfB = 0.5 * an.ref.b;
+    const G0 = (4 * G.reduce((s, g) => s + g, 0) * an.dz) / (Math.PI * an.ref.b);
+
+    // Lift ribbon
+    t.liftGroup.visible = showLift;
+    if (showLift) {
+      const pos = t.ribbon.geometry.attributes.position, col = t.ribbon.geometry.attributes.color;
+      const top = t.ribbonTop.geometry.attributes.position, ell = t.ellipse.geometry.attributes.position, rib = t.ribs.geometry.attributes.position;
+      const gMax = Math.max(1e-6, ...G.map(Math.abs));
+      let last = anchors.find((p) => p.has) || anchors[0];
+      for (let k = 0; k < an.Ns; k++) {
+        const p = anchors[k].has ? anchors[k] : { ...last, z: anchors[k].z };
+        if (anchors[k].has) last = anchors[k];
+        const base = new THREE.Vector3(p.xb, p.top + 0.01, p.z);
+        const tip = base.clone().addScaledVector(liftB, kfix * G[k]);
+        pos.setXYZ(2 * k, base.x, base.y, base.z);
+        pos.setXYZ(2 * k + 1, tip.x, tip.y, tip.z);
+        const s = Math.abs(G[k]) / gMax;
+        col.setXYZ(2 * k, 0.05, 0.25, 0.2);
+        col.setXYZ(2 * k + 1, 0.2 + 0.4 * s, 0.75 + 0.25 * s, 0.45);
+        top.setXYZ(k, tip.x, tip.y, tip.z);
+        const eta = (p.z - an.ref.zMid) / halfB;
+        const e = base.clone().addScaledVector(liftB, kfix * G0 * Math.sqrt(Math.max(0, 1 - eta * eta)));
+        ell.setXYZ(k, e.x, e.y, e.z);
+        rib.setXYZ(2 * k, base.x, base.y, base.z);
+        rib.setXYZ(2 * k + 1, tip.x, tip.y, tip.z);
+      }
+      [pos, col, top, ell, rib].forEach((x) => { x.needsUpdate = true; });
+      t.ribbon.geometry.computeBoundingSphere();
+      t.ellipse.computeLineDistances();
+    }
+
+    // Drag distribution (×10) + downwash in the Trefftz plane
+    t.dragGroup.visible = showDrag;
+    if (showDrag) {
+      const cd0Auto = aero.cdParasitic * (aero.Sref / aero.Sauto);
+      const xW = an.bbox.max[0] + 0.25 * an.length;
+      for (let k = 0; k < an.Ns; k++) {
+        const p = anchors[k];
+        const da = t.dragArrows[k], wa = t.downArrows[k];
+        if (!p.has) { da.visible = false; wa.visible = false; continue; }
+        da.visible = true; wa.visible = true;
+        const dPrime = Math.max(0, G[k] * W[k]) + cd0Auto * p.c; // D'/q
+        setArrow(da, new THREE.Vector3(p.xte + 0.01, p.yMid, p.z), Vb, Math.max(0.01, 0.5 * kfix * dPrime * 10));
+        const wl = Math.abs(W[k]) * 2.2 * an.ref.b;
+        setArrow(wa, new THREE.Vector3(xW, p.yMid + 0.5 * wl * Math.sign(W[k]), p.z), liftB.clone().multiplyScalar(-Math.sign(W[k]) || -1), Math.max(0.01, wl));
+      }
+    }
+
+    // Integrated forces at the center of pressure (world frame)
+    t.forceGroup.visible = showForces;
+    if (showForces) {
+      const k0 = Math.max(0, Math.min(an.Ns - 1, Math.floor((an.ref.zMid - an.zEdges[0]) / an.dz)));
+      const c0 = anchors[k0].has ? anchors[k0] : anchors.find((p) => p.has);
+      const cpBody = new THREE.Vector3(aero.xCpBody, (c0?.top || 0) + 0.02, an.ref.zMid);
+      const cpWorld = t.bodyGroup.localToWorld(cpBody.clone());
+      const scale = 1.7;
+      const Llen = scale * Math.abs(aero.CL) + 0.02;
+      const Dlen = scale * aero.CD * 10 + 0.02;
+      const up = new THREE.Vector3(0, Math.sign(aero.CL) || 1, 0);
+      setArrow(t.liftArrow, cpWorld, up, Llen);
+      setArrow(t.dragArrow, cpWorld, new THREE.Vector3(1, 0, 0), Dlen);
+      const resDir = new THREE.Vector3(aero.CD, aero.CL, 0);
+      const Rlen = scale * resDir.length();
+      setArrow(t.resArrow, cpWorld, resDir, Rlen);
+      t.hub.position.copy(cpWorld);
+      t.liftTip = cpWorld.clone().addScaledVector(up, Llen + 0.05);
+      t.dragTip = cpWorld.clone().add(new THREE.Vector3(Dlen + 0.15, -0.08, 0));
+      t.resTip = cpWorld.clone().add(resDir.normalize().multiplyScalar(Rlen * 0.6)).add(new THREE.Vector3(0.35, 0, 0));
+    }
+  }, [aero, an, aoa, sideslip, mach, viewMode, showOil, showGrid, showForces, showLift, showDrag]);
+
+  // ---- streamlines & tip vortices (debounced; traced through the 3D field) ------------
+  const flowKey = an && aero.hasModel ? `${aoa}|${sideslip}|${(aero.loadScale || 1).toFixed(3)}` : '';
+  useEffect(() => {
+    const t = T.current;
+    if (!t.streamLines) return undefined;
+    t.streamLines.visible = !!an && showStreamlines;
+    t.vortexLines.visible = !!an && showVortices;
+    if (!an || (!showStreamlines && !showVortices)) return undefined;
+    const id = setTimeout(() => {
+      const t0 = performance.now();
+      const F = buildFlowField(an, aoa, sideslip, aero.loadScale || 1);
+      const setLines = (obj, data) => {
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.BufferAttribute(data.position, 3));
+        g.setAttribute('aSpeed', new THREE.BufferAttribute(data.speed, 1));
+        g.setAttribute('aTime', new THREE.BufferAttribute(data.time, 1));
+        g.setAttribute('aSeed', new THREE.BufferAttribute(data.seed, 1));
+        obj.geometry.dispose();
+        obj.geometry = g;
+        const [lo, hi] = percentileRange(data.speed, 0.03, 0.99);
+        obj.material.uniforms.uRange.value.set(Math.max(0.08, 1 - lo), Math.max(0.05, hi - 1));
+      };
+      let nLines = 0;
+      if (showStreamlines) { const s = traceStreamlines(an, F, 1.15); setLines(t.streamLines, s); nLines += s.lineCount; }
+      if (showVortices) { const v = traceTipVortices(an, F); setLines(t.vortexLines, v); nLines += v.lineCount; }
+      setFlowStats({ lines: nLines, ms: Math.round(performance.now() - t0) });
+    }, 160);
+    return () => clearTimeout(id);
+  }, [an, flowKey, showStreamlines, showVortices]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ==========================================================================
+  // 9. MODEL UPLOAD / ORIENTATION
+  // ==========================================================================
+  const processBody = async (body, meta) => {
+    setLoading({ stage: 'Building render buffers…' });
+    await tick();
+    const { normals, bary } = buildRenderAttributes(body);
+    setLoading({ stage: 'Voxelizing, extracting planform & solving vortex lattice…' });
+    await tick();
+    const analysis = analyzeGeometry(body);
+    const loadTex = buildLoadTexture(analysis);
+    setModel({ ...meta, positions: body, normals, bary, an: analysis, loadTex });
+    setLoading(null);
+    return analysis;
   };
 
-  const setCameraPreset = (preset) => {
-    if (preset === 'iso') cameraSpherical.current = { radius: 7.4, theta: -0.72, phi: 0.98 };
-    if (preset === 'side') cameraSpherical.current = { radius: 7.5, theta: Math.PI / 2, phi: Math.PI / 2 };
-    if (preset === 'top') cameraSpherical.current = { radius: 8.6, theta: 0.01, phi: 0.18 };
-    if (cameraRef.current) {
-      const { radius, theta, phi } = cameraSpherical.current;
-      cameraRef.current.position.x = radius * Math.sin(phi) * Math.cos(theta);
-      cameraRef.current.position.y = radius * Math.cos(phi);
-      cameraRef.current.position.z = radius * Math.sin(phi) * Math.sin(theta);
-      cameraRef.current.lookAt(0.1, -0.1, 0);
+  const handleFile = async (file) => {
+    if (!file) return;
+    setLoadError(null);
+    try {
+      setLoading({ stage: `Reading ${file.name} (${(file.size / 1e6).toFixed(1)} MB)…` });
+      await tick();
+      const buffer = await file.arrayBuffer();
+      setLoading({ stage: 'Parsing triangles…' });
+      await tick();
+      const parsed = parseModelFile(file.name, buffer);
+      const pos = sanitizeTriangles(parsed.positions);
+      if (pos.length < 9) throw new Error('The file contains no valid triangles.');
+      setLoading({ stage: 'Detecting nose, span and up axes…' });
+      await tick();
+      const bb = computeBBox(pos);
+      const rawMaxDim = Math.max(...bb.size);
+      const ori = detectOrientation(pos, bb);
+      const body = toBodyFrame(pos, ori.R, ori.center, DISPLAY_SIZE / rawMaxDim);
+      const meta = {
+        fileName: file.name, format: parsed.format, triangles: pos.length / 9, fileMB: file.size / 1e6,
+        rawMaxDim, guessedUnits: guessUnits(rawMaxDim), R: ori.R, orientInfo: ori.info
+      };
+      const analysis = await processBody(body, meta);
+      setUnits('auto');
+      setSRefInput('');
+      setCRefInput('');
+      setAgentMessages((prev) => [...prev, {
+        role: 'assistant',
+        text: `Loaded "${file.name}" — ${meta.format}, ${(pos.length / 9).toLocaleString()} triangles, all rendered at full resolution. Auto-oriented (span = CAD ${ori.info.spanAxis}, up = CAD ${ori.info.upAxis}${ori.info.hasFin ? ', tail found from the fin' : ''}); use the Align buttons if the nose points the wrong way. Built a ${analysis.grid.nx}×${analysis.grid.ny}×${analysis.grid.nz} distance field and a ${analysis.nPanels}-panel vortex lattice in ${analysis.ms} ms.`,
+        time: new Date().toLocaleTimeString()
+      }]);
+    } catch (err) {
+      console.error(err);
+      setLoadError(err.message || String(err));
+      setLoading(null);
     }
   };
 
-  // ============================================================================
-  // 6. AUTOMATED 4-STAGE CFD SOLVER PIPELINE RUNNER
-  // ============================================================================
+  const reorient = async (axis, turns) => {
+    if (!model) return;
+    const body = rotateBody(model.positions, axis, turns);
+    const q = ((turns % 4) + 4) % 4;
+    const cs = [1, 0, -1, 0][q], sn = [0, 1, 0, -1][q];
+    const Q = axis === 'x' ? [[1, 0, 0], [0, cs, -sn], [0, sn, cs]] : axis === 'y' ? [[cs, 0, sn], [0, 1, 0], [-sn, 0, cs]] : [[cs, -sn, 0], [sn, cs, 0], [0, 0, 1]];
+    const R = Q.map((row) => [0, 1, 2].map((j) => row[0] * model.R[0][j] + row[1] * model.R[1][j] + row[2] * model.R[2][j]));
+    const { positions, normals, bary, an: _an, loadTex, ...meta } = model;
+    void positions; void normals; void bary; void _an; void loadTex;
+    await processBody(body, { ...meta, R });
+  };
+
+  // ==========================================================================
+  // 10. PIPELINE ANIMATION / PRESETS / AGENT
+  // ==========================================================================
   const triggerAutomatedCFDRun = (reasonLabel = 'Manual Launch') => {
     if (isSimulating) return;
     setIsSimulating(true);
-    setPipelineStage(1);
     setProgressIter(5);
-
-    setRpcHistory((prev) => [
-      {
-        timestamp: new Date().toLocaleTimeString(),
-        method: 'ansys_fluent_mcp.run_aero_cfd_pipeline',
-        params: {
-          trigger: reasonLabel,
-          geometry,
-          mach,
-          aoa_deg: aoa,
-          altitude_m: altitude,
-          y_plus_first_layer_um: Number(aero.firstLayerHeightUm.toFixed(2)),
-          solver: aero.solverType
-        }
-      },
-      ...prev.slice(0, 5)
-    ]);
-
-    setTimeout(() => {
-      setPipelineStage(2);
-      setProgressIter(45);
-    }, 600);
-    setTimeout(() => {
-      setPipelineStage(3);
-      setProgressIter(140);
-    }, 1300);
-    setTimeout(() => {
-      setPipelineStage(4);
-      setProgressIter(iterations);
-      setIsSimulating(false);
-    }, 2100);
+    setRpcHistory((prev) => [{
+      timestamp: new Date().toLocaleTimeString(),
+      method: 'ansys_fluent_mcp.run_aero_cfd_pipeline',
+      params: { trigger: reasonLabel, cad_file: cadFileName, mach, aoa_deg: aoa, altitude_m: altitude, y_plus_first_layer_um: +aero.firstLayerHeightUm.toFixed(2), solver: aero.solverType }
+    }, ...prev.slice(0, 5)]);
+    setTimeout(() => setProgressIter(45), 600);
+    setTimeout(() => setProgressIter(140), 1300);
+    setTimeout(() => { setProgressIter(iterations); setIsSimulating(false); }, 2100);
   };
 
-  const applyRegimePreset = (preset) => {
-    setMach(preset.mach);
-    setAoa(preset.aoa);
-    setSideslip(preset.sideslip);
-    setAltitude(preset.altitude);
-    setTargetYPlus(preset.yPlus);
-    setTurbulence(preset.turbulence);
-    setMeshDensity(preset.meshDensity);
-    triggerAutomatedCFDRun(`Preset: ${preset.label}`);
+  const applyRegimePreset = (p) => {
+    setMach(p.mach); setAoa(p.aoa); setSideslip(p.sideslip); setAltitude(p.altitude);
+    setTargetYPlus(p.yPlus); setTurbulence(p.turbulence); setMeshDensity(p.meshDensity);
   };
 
-  const selectGeometryPreset = (key) => {
-    const spec = PRESET_GEOMETRIES[key];
-    setGeometry(key);
-    setChord(spec.chord);
-    setRefArea(spec.refArea);
-    setCadFileName(`${key}_watertight.step`);
-  };
+  const handleSendPrompt = (customPrompt) => {
+    const promptText = (customPrompt ?? chatInput).trim();
+    if (!promptText) return;
+    if (!customPrompt) setChatInput('');
+    setAgentMessages((prev) => [...prev, { role: 'user', text: promptText, time: new Date().toLocaleTimeString() }]);
+    const lower = promptText.toLowerCase();
+    let nM = mach, nA = aoa, nAlt = altitude, nB = sideslip, nT = turbulence;
+    const mm = lower.match(/mach\s*([0-9]*\.?[0-9]+)/) || lower.match(/\bm\s*([0-9]*\.[0-9]+)/);
+    if (mm) nM = Math.min(2.5, Math.max(0.05, parseFloat(mm[1])));
+    else if (lower.includes('supersonic')) nM = 1.6;
+    else if (lower.includes('transonic')) nM = 0.84;
+    const am = lower.match(/(?:aoa|alpha|angle of attack)\s*(?:of|=|:)?\s*(-?[0-9]*\.?[0-9]+)/) || lower.match(/(-?[0-9]*\.?[0-9]+)\s*(?:deg|°)\s*(?:aoa|alpha)?/);
+    if (am) nA = Math.min(22, Math.max(-6, parseFloat(am[1])));
+    else if (lower.includes('stall')) nA = Math.min(22, Math.round((aero.aStallDeg || 14) + 2));
+    const bm = lower.match(/(?:sideslip|beta|yaw)\s*(?:of|=|:)?\s*(-?[0-9]*\.?[0-9]+)/);
+    if (bm) nB = Math.min(12, Math.max(-12, parseFloat(bm[1])));
+    const km = lower.match(/([0-9]+(?:\.[0-9]+)?)\s*km\b/);
+    const fm = lower.match(/([0-9][0-9,]*)\s*(?:ft|feet)\b/);
+    const mtr = lower.match(/([0-9][0-9,]*)\s*(?:m|meters|metres)\b(?!\s*\/)/);
+    if (km) nAlt = parseFloat(km[1]) * 1000;
+    else if (fm) nAlt = parseFloat(fm[1].replace(/,/g, '')) * 0.3048;
+    else if (mtr) nAlt = parseFloat(mtr[1].replace(/,/g, ''));
+    nAlt = Math.min(20000, Math.max(0, Math.round(nAlt)));
+    if (lower.includes('spalart')) nT = 'spalart-allmaras';
+    else if (lower.includes('epsilon')) nT = 'k-epsilon-realizable';
+    else if (lower.includes('sst') || lower.includes('omega')) nT = 'k-omega-sst';
+    setMach(nM); setAoa(nA); setAltitude(nAlt); setSideslip(nB); setTurbulence(nT);
 
-  const handleCadUpload = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const parsedCad = await parseUploaded3DFile(file);
-      setCustomCadData(parsedCad);
-      setCadFileName(file.name);
-      setGeometry('custom_cad');
-      setChord(Number(parsedCad.chord.toFixed(2)));
-      setRefArea(Number(parsedCad.refArea.toFixed(2)));
-      setAgentMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          text: `Loaded 3D model "${file.name}" (${parsedCad.format}, ${parsedCad.triangles.toLocaleString()} triangles). Extracted exact leading/trailing edges and wingtip coordinates so all streamlines, vortices, and Cp contours conform directly to your model.`,
-          time: new Date().toLocaleTimeString()
-        }
-      ]);
-      triggerAutomatedCFDRun(`CAD 3D Import: ${file.name} (${parsedCad.triangles.toLocaleString()} tris)`);
-    } catch (err) {
-      console.error('3D CAD Parse Error:', err);
+    let reply;
+    if (!an) {
+      reply = `Set Mach ${nM.toFixed(2)}, α ${nA.toFixed(1)}°, β ${nB.toFixed(1)}°, altitude ${nAlt.toLocaleString()} m. Upload a model to get loads and flow visualization.`;
+    } else {
+      const est = computeFlightAero({ an, mach: nM, aoa: nA, sideslip: nB, altitude: nAlt, metersPerUnit, sRefOverride, cRefOverride, targetYPlus, prismLayers, meshDensity });
+      reply = `${cadFileName} at Mach ${nM.toFixed(2)}, α ${nA.toFixed(1)}°, ${nAlt.toLocaleString()} m: CL ${est.CL.toFixed(3)}, CD ${est.CD.toFixed(4)}, L/D ${est.LD.toFixed(1)}, lift ${(est.liftN / 1000).toFixed(2)} kN, drag ${(est.dragN / 1000).toFixed(3)} kN (quick VLM estimate${est.stallSigma > 0.5 ? ' — beyond stall, separation model active' : ''}). Fluent setup: ${est.solverType}, Δy₁ = ${est.firstLayerHeightUm.toFixed(1)} µm for y⁺ = ${targetYPlus}.`;
     }
+    setAgentMessages((prev) => [...prev, { role: 'assistant', text: reply, time: new Date().toLocaleTimeString() }]);
+    triggerAutomatedCFDRun('MCP Agent Tool Call');
   };
 
-  // ============================================================================
-  // 7. MULTI-ANGLE 3D SNAPSHOT CAPTURE & STANDALONE PDF REPORT BUILDER
-  // ============================================================================
+  const copyPythonToClipboard = () => {
+    navigator.clipboard?.writeText(pyFluentScript);
+    setCopiedCode(true);
+    setTimeout(() => setCopiedCode(false), 2000);
+  };
+
+  // ==========================================================================
+  // 11. SNAPSHOTS & PDF REPORT
+  // ==========================================================================
   const openAndGenerateReportPreview = () => {
-    const renderer = rendererRef.current;
-    const scene = sceneRef.current;
-    const camera = cameraRef.current;
-    if (!renderer || !scene || !camera) return;
-
-    const savedSpherical = { ...cameraSpherical.current };
-    const savedViewMode = viewMode;
-    const savedStreamlines = showStreamlines;
-
-    const captureFrameAt = (theta, phi, radius, tempMode, tempStream) => {
-      camera.position.x = radius * Math.sin(phi) * Math.cos(theta);
-      camera.position.y = radius * Math.cos(phi);
-      camera.position.z = radius * Math.sin(phi) * Math.sin(theta);
-      camera.lookAt(0.1, -0.1, 0);
-
-      if (aircraftGroupRef.current) {
-        applyAircraftVertexCpColors(
-          aircraftGroupRef.current,
-          mach,
-          aoa,
-          sideslip,
-          tempMode,
-          modelProfileRef.current
-        );
-      }
-      if (streamlinesRef.current) {
-        streamlinesRef.current.visible = tempStream;
-      }
-
-      renderer.render(scene, camera);
-      return renderer.domElement.toDataURL('image/jpeg', 0.94);
+    const t = T.current;
+    if (!t.renderer || !model) return;
+    const saved = { ...t.orbit, target: t.orbit.target.clone() };
+    const shot = (preset) => {
+      fitCamera(preset);
+      t.renderer.render(t.scene, t.camera);
+      return t.renderer.domElement.toDataURL('image/jpeg', 0.92);
     };
-
-    const isoSnap = captureFrameAt(-0.72, 0.98, 7.2, 'cp', true);
-    const sideSnap = captureFrameAt(Math.PI / 2, Math.PI / 2, 7.5, 'cp', false);
-    const topSnap = captureFrameAt(0.01, 0.2, 8.8, 'cp', true);
-    const meshSnap = captureFrameAt(-0.65, 1.05, 7.2, 'mesh', false);
-
-    cameraSpherical.current = savedSpherical;
-    camera.position.x = savedSpherical.radius * Math.sin(savedSpherical.phi) * Math.cos(savedSpherical.theta);
-    camera.position.y = savedSpherical.radius * Math.cos(savedSpherical.phi);
-    camera.position.z = savedSpherical.radius * Math.sin(savedSpherical.phi) * Math.sin(savedSpherical.theta);
-    camera.lookAt(0.1, -0.1, 0);
-    if (aircraftGroupRef.current) {
-      applyAircraftVertexCpColors(
-        aircraftGroupRef.current,
-        mach,
-        aoa,
-        sideslip,
-        savedViewMode,
-        modelProfileRef.current
-      );
-    }
-    if (streamlinesRef.current) {
-      streamlinesRef.current.visible = savedStreamlines;
-    }
-    renderer.render(scene, camera);
-
-    const resChartUrl = renderResidualChartToDataURL(residualHistory);
-    const polarChartUrl = renderPolarChartToDataURL(polarData, aoa);
-
+    const isoSnap = shot('iso');
+    const sideSnap = shot('side');
+    const topSnap = shot('top');
+    const meshSnap = shot('front');
+    Object.assign(t.orbit, saved);
+    t.orbit.target.copy(saved.target);
+    t.applyCamera();
     setReportSnapshots({
-      isoSnap,
-      sideSnap,
-      topSnap,
-      meshSnap,
-      resChartUrl,
-      polarChartUrl,
+      isoSnap, sideSnap, topSnap, meshSnap,
+      resChartUrl: renderResidualChartToDataURL(residualHistory),
+      polarChartUrl: renderPolarChartToDataURL(polarData, aoa),
       generatedAt: new Date().toLocaleString()
     });
     setReportModalOpen(true);
   };
 
   const downloadFullPDFReport = async () => {
-    if (!reportSnapshots) return;
+    if (!reportSnapshots || !aero.hasModel) return;
     setIsGeneratingPdf(true);
-
     try {
-      const loadImg = (src) =>
-        new Promise((resolve) => {
-          const img = new Image();
-          img.onload = () => resolve(img);
-          img.src = src;
-        });
-
-      const [isoImg, sideImg, topImg, meshImg, resImg, polarImg] = await Promise.all([
-        loadImg(reportSnapshots.isoSnap),
-        loadImg(reportSnapshots.sideSnap),
-        loadImg(reportSnapshots.topSnap),
-        loadImg(reportSnapshots.meshSnap),
-        loadImg(reportSnapshots.resChartUrl),
-        loadImg(reportSnapshots.polarChartUrl)
+      const loadImg = (src) => new Promise((resolve) => { const img = new Image(); img.onload = () => resolve(img); img.src = src; });
+      const [isoImg, sideImg, topImg, frontImg, resImg, polarImg] = await Promise.all([
+        loadImg(reportSnapshots.isoSnap), loadImg(reportSnapshots.sideSnap), loadImg(reportSnapshots.topSnap),
+        loadImg(reportSnapshots.meshSnap), loadImg(reportSnapshots.resChartUrl), loadImg(reportSnapshots.polarChartUrl)
       ]);
-
-      // PAGE 1
       const p1 = document.createElement('canvas');
-      p1.width = 1224;
-      p1.height = 1584;
+      p1.width = 1224; p1.height = 1584;
       const c1 = p1.getContext('2d');
-
-      c1.fillStyle = '#070b14';
-      c1.fillRect(0, 0, 1224, 1584);
-
-      c1.fillStyle = '#0f172a';
-      c1.fillRect(0, 0, 1224, 118);
-      c1.fillStyle = '#06b6d4';
-      c1.fillRect(0, 115, 1224, 4);
-
-      c1.fillStyle = '#f8fafc';
-      c1.font = 'bold 30px Segoe UI, sans-serif';
-      c1.fillText('AEROFLOW MCP — ANSYS FLUENT AERODYNAMIC CFD REPORT', 48, 56);
-      c1.fillStyle = '#38bdf8';
-      c1.font = '16px Consolas, monospace';
-      c1.fillText(`Model: ${aero.geom.name} (${cadFileName})  |  Generated: ${reportSnapshots.generatedAt}`, 48, 90);
-
+      c1.fillStyle = '#070b14'; c1.fillRect(0, 0, 1224, 1584);
+      c1.fillStyle = '#0f172a'; c1.fillRect(0, 0, 1224, 118);
+      c1.fillStyle = '#06b6d4'; c1.fillRect(0, 115, 1224, 4);
+      c1.fillStyle = '#f8fafc'; c1.font = 'bold 30px Segoe UI, sans-serif';
+      c1.fillText('AEROFLOW — AERODYNAMIC ESTIMATE & CFD SETUP REPORT', 48, 56);
+      c1.fillStyle = '#38bdf8'; c1.font = '16px Consolas, monospace';
+      c1.fillText(`Model: ${cadFileName}  |  Generated: ${reportSnapshots.generatedAt}`, 48, 90);
       const kpis = [
-        { label: 'LIFT COEFF (CL)', val: aero.CL.toFixed(4), sub: `Lift: ${(aero.liftN / 1000).toFixed(2)} kN`, color: '#22d3ee' },
-        { label: 'DRAG COEFF (CD)', val: aero.CD.toFixed(5), sub: `Drag: ${(aero.dragN / 1000).toFixed(2)} kN`, color: '#fbbf24' },
-        { label: 'AERO EFFICIENCY (L/D)', val: aero.LD.toFixed(2), sub: aero.regimeLabel, color: '#34d399' },
-        { label: 'MOMENT COEFF (CM)', val: aero.CM.toFixed(4), sub: `Re = ${aero.reynolds.toExponential(2)}`, color: '#c084fc' }
+        { label: 'LIFT COEFF (CL)', val: aero.CL.toFixed(4), sub: `Lift: ${(aero.liftN / 1000).toFixed(3)} kN`, color: '#22d3ee' },
+        { label: 'DRAG COEFF (CD)', val: aero.CD.toFixed(5), sub: `Drag: ${(aero.dragN / 1000).toFixed(3)} kN`, color: '#fbbf24' },
+        { label: 'EFFICIENCY (L/D)', val: aero.LD.toFixed(2), sub: aero.regimeLabel, color: '#34d399' },
+        { label: 'PITCH (CM)', val: aero.CM.toFixed(4), sub: `Static margin ${(aero.staticMargin * 100).toFixed(1)}% MAC`, color: '#c084fc' }
       ];
       kpis.forEach((k, idx) => {
-        const bx = 48 + idx * 288;
-        const by = 148;
-        c1.fillStyle = '#0f172a';
-        c1.fillRect(bx, by, 264, 112);
-        c1.strokeStyle = '#1e293b';
-        c1.lineWidth = 2;
-        c1.strokeRect(bx, by, 264, 112);
-
-        c1.fillStyle = '#94a3b8';
-        c1.font = 'bold 13px Consolas, monospace';
-        c1.fillText(k.label, bx + 18, by + 30);
-        c1.fillStyle = k.color;
-        c1.font = 'bold 34px Consolas, monospace';
-        c1.fillText(k.val, bx + 18, by + 72);
-        c1.fillStyle = '#64748b';
-        c1.font = '13px Consolas, monospace';
-        c1.fillText(k.sub, bx + 18, by + 96);
+        const bx = 48 + idx * 288, by = 148;
+        c1.fillStyle = '#0f172a'; c1.fillRect(bx, by, 264, 112);
+        c1.strokeStyle = '#1e293b'; c1.lineWidth = 2; c1.strokeRect(bx, by, 264, 112);
+        c1.fillStyle = '#94a3b8'; c1.font = 'bold 13px Consolas, monospace'; c1.fillText(k.label, bx + 18, by + 30);
+        c1.fillStyle = k.color; c1.font = 'bold 34px Consolas, monospace'; c1.fillText(k.val, bx + 18, by + 72);
+        c1.fillStyle = '#64748b'; c1.font = '13px Consolas, monospace'; c1.fillText(k.sub, bx + 18, by + 96);
       });
-
-      c1.fillStyle = '#e2e8f0';
-      c1.font = 'bold 20px Segoe UI, sans-serif';
-      c1.fillText('1. 3D WIND TUNNEL SURFACE PRESSURE (Cp) & POLY-HEXCORE MESH VIEWS', 48, 304);
-
-      const views = [
-        { img: isoImg, title: 'Isometric 3D Surface LIC + Cp & Streamlines' },
-        { img: sideImg, title: `Side Elevation View (AoA = ${aoa}°, Mach = ${mach.toFixed(2)})` },
-        { img: topImg, title: 'Top Planform Suction Distribution & Wake' },
-        { img: meshImg, title: `Surface Mesh Wireframe (~${(aero.totalCells / 1e6).toFixed(2)}M Poly-Hexcore Cells)` }
-      ];
-      views.forEach((v, idx) => {
-        const col = idx % 2;
-        const row = Math.floor(idx / 2);
-        const vx = 48 + col * 576;
-        const vy = 324 + row * 372;
-        c1.fillStyle = '#090d16';
-        c1.fillRect(vx, vy, 552, 348);
-        c1.drawImage(v.img, vx + 4, vy + 4, 544, 304);
-        c1.strokeStyle = '#1e293b';
-        c1.strokeRect(vx, vy, 552, 348);
-        c1.fillStyle = '#cbd5e1';
-        c1.font = 'bold 14px Consolas, monospace';
-        c1.fillText(v.title, vx + 14, vy + 332);
+      c1.fillStyle = '#e2e8f0'; c1.font = 'bold 20px Segoe UI, sans-serif';
+      c1.fillText('1. SURFACE PRESSURE, STREAMLINES & LOADS (4 VIEWS)', 48, 304);
+      [
+        { img: isoImg, title: 'Isometric' },
+        { img: sideImg, title: `Side (α = ${aoa}°, M = ${mach.toFixed(2)})` },
+        { img: topImg, title: 'Top planform' },
+        { img: frontImg, title: 'Front' }
+      ].forEach((v, idx) => {
+        const vx = 48 + (idx % 2) * 576, vy = 324 + Math.floor(idx / 2) * 372;
+        c1.fillStyle = '#090d16'; c1.fillRect(vx, vy, 552, 348);
+        const ar = v.img.width / v.img.height;
+        let w = 544, h = 544 / ar;
+        if (h > 304) { h = 304; w = 304 * ar; }
+        c1.drawImage(v.img, vx + 4 + (544 - w) / 2, vy + 4 + (304 - h) / 2, w, h);
+        c1.strokeStyle = '#1e293b'; c1.strokeRect(vx, vy, 552, 348);
+        c1.fillStyle = '#cbd5e1'; c1.font = 'bold 14px Consolas, monospace'; c1.fillText(v.title, vx + 14, vy + 332);
       });
-
-      c1.fillStyle = '#e2e8f0';
-      c1.font = 'bold 20px Segoe UI, sans-serif';
-      c1.fillText('2. ISA ATMOSPHERE, COMPRESSIBILITY & BOUNDARY LAYER (Y+) PARAMETERS', 48, 1104);
-
-      const tableRows = [
-        ['Freestream Mach Number', `${mach.toFixed(3)} (${aero.regimeLabel})`, 'Target Wall y+', `${targetYPlus.toFixed(2)}`],
-        ['Angle of Attack / Sideslip', `alpha = ${aoa.toFixed(2)} deg  |  beta = ${sideslip.toFixed(2)} deg`, '1st Prism Layer Height (dy1)', `${aero.firstLayerHeightUm.toFixed(2)} um (${aero.firstLayerHeightM.toExponential(2)} m)`],
-        ['Flight Altitude (ISA)', `${altitude.toLocaleString()} m (${Math.round(altitude * 3.28084).toLocaleString()} ft)`, 'Prism Inflation Layers', `${prismLayers} Smooth-Transition Layers (${aero.totalBLThicknessMm.toFixed(1)} mm)`],
-        ['Freestream Velocity (U_inf)', `${aero.velocity.toFixed(2)} m/s  (a = ${aero.speedOfSound.toFixed(1)} m/s)`, 'Volume Mesh Architecture', `Ansys Poly-Hexcore (~${aero.totalCells.toLocaleString()} cells)`],
-        ['Static Pressure & Temp', `${(aero.pressure / 1000).toFixed(2)} kPa  |  ${aero.temperature.toFixed(2)} K`, 'Turbulence Closure Model', turbulence.toUpperCase()],
-        ['Air Density & Viscosity', `${aero.density.toFixed(4)} kg/m^3  |  ${aero.mu.toExponential(3)} Pa*s`, 'Selected Ansys Solver', aero.solverType],
-        ['Chord Reynolds Number', `Re_c = ${aero.reynolds.toExponential(3)} (c = ${chord} m, S = ${refArea} m^2)`, '3D Flow Direction Vector', `[${aero.flowVector.join(', ')}]`]
+      c1.fillStyle = '#e2e8f0'; c1.font = 'bold 20px Segoe UI, sans-serif';
+      c1.fillText('2. GEOMETRY, ATMOSPHERE & MESH PARAMETERS', 48, 1104);
+      const rows = [
+        ['Mach / Regime', `${mach.toFixed(3)} (${aero.regimeLabel})`, 'Target wall y+', `${targetYPlus.toFixed(2)}`],
+        ['Alpha / Beta', `${aoa.toFixed(2)} deg | ${sideslip.toFixed(2)} deg`, 'First layer dy1', `${aero.firstLayerHeightUm.toFixed(2)} um`],
+        ['Altitude (ISA)', `${altitude.toLocaleString()} m`, 'Span / AR', `${(an.ref.b * metersPerUnit).toFixed(3)} m | ${aero.ARref.toFixed(2)}`],
+        ['Velocity', `${aero.velocity.toFixed(2)} m/s (a = ${aero.speedOfSound.toFixed(1)})`, 'S_ref / c_ref', `${aero.Sref.toFixed(4)} m2 | ${aero.cRef.toFixed(4)} m`],
+        ['Pressure / Temp', `${(aero.pressure / 1000).toFixed(2)} kPa | ${aero.temperature.toFixed(2)} K`, 'Wetted area', `${(an.wetArea * metersPerUnit ** 2).toFixed(3)} m2`],
+        ['Density / Visc.', `${aero.density.toFixed(4)} | ${aero.mu.toExponential(3)}`, 'Sweep c/4 / t/c', `${an.ref.sweepDeg.toFixed(1)} deg | ${(an.ref.tc * 100).toFixed(1)}%`],
+        ['Reynolds (c_ref)', aero.reynolds.toExponential(3), 'Span efficiency e', aero.oswald.toFixed(3)]
       ];
-
-      tableRows.forEach((r, idx) => {
+      rows.forEach((r, idx) => {
         const ry = 1126 + idx * 52;
-        c1.fillStyle = idx % 2 === 0 ? '#0f172a' : '#0b1120';
-        c1.fillRect(48, ry, 1128, 48);
-        c1.strokeStyle = '#1e293b';
-        c1.strokeRect(48, ry, 1128, 48);
-
-        c1.fillStyle = '#94a3b8';
-        c1.font = '14px Consolas, monospace';
-        c1.fillText(r[0], 64, ry + 30);
-        c1.fillStyle = '#f8fafc';
-        c1.font = 'bold 14px Consolas, monospace';
-        c1.fillText(r[1], 310, ry + 30);
-
-        c1.fillStyle = '#94a3b8';
-        c1.font = '14px Consolas, monospace';
-        c1.fillText(r[2], 640, ry + 30);
-        c1.fillStyle = '#38bdf8';
-        c1.font = 'bold 14px Consolas, monospace';
-        c1.fillText(r[3], 905, ry + 30);
+        c1.fillStyle = idx % 2 === 0 ? '#0f172a' : '#0b1120'; c1.fillRect(48, ry, 1128, 48);
+        c1.strokeStyle = '#1e293b'; c1.strokeRect(48, ry, 1128, 48);
+        c1.fillStyle = '#94a3b8'; c1.font = '14px Consolas, monospace'; c1.fillText(r[0], 64, ry + 30);
+        c1.fillStyle = '#f8fafc'; c1.font = 'bold 14px Consolas, monospace'; c1.fillText(r[1], 260, ry + 30);
+        c1.fillStyle = '#94a3b8'; c1.font = '14px Consolas, monospace'; c1.fillText(r[2], 640, ry + 30);
+        c1.fillStyle = '#38bdf8'; c1.font = 'bold 14px Consolas, monospace'; c1.fillText(r[3], 860, ry + 30);
       });
+      c1.fillStyle = '#64748b'; c1.font = '13px Consolas, monospace';
+      c1.fillText('Page 1 of 2 — values are a vortex-lattice + empirical-drag estimate; run the generated PyFluent script for CFD.', 48, 1545);
 
-      c1.fillStyle = '#64748b';
-      c1.font = '13px Consolas, monospace';
-      c1.fillText('Page 1 of 2 — AeroFlow MCP Automated Ansys Fluent Post-Processor', 48, 1545);
-
-      // PAGE 2
       const p2 = document.createElement('canvas');
-      p2.width = 1224;
-      p2.height = 1584;
+      p2.width = 1224; p2.height = 1584;
       const c2 = p2.getContext('2d');
-
-      c2.fillStyle = '#070b14';
-      c2.fillRect(0, 0, 1224, 1584);
-      c2.fillStyle = '#0f172a';
-      c2.fillRect(0, 0, 1224, 96);
-      c2.fillStyle = '#10b981';
-      c2.fillRect(0, 93, 1224, 3);
-
-      c2.fillStyle = '#f8fafc';
-      c2.font = 'bold 26px Segoe UI, sans-serif';
-      c2.fillText('3. SOLVER CONVERGENCE TELEMETRY, AOA POLAR SWEEP & MCP CONFIG', 48, 58);
-
-      c2.drawImage(resImg, 48, 128, 1128, 460);
-      c2.drawImage(polarImg, 48, 616, 1128, 460);
-
-      c2.fillStyle = '#e2e8f0';
-      c2.font = 'bold 18px Segoe UI, sans-serif';
-      c2.fillText('4. ANGLE-OF-ATTACK POLAR TABLE (-4 DEG TO +20 DEG)', 48, 1118);
-
-      const headers = ['AoA (deg)', 'Lift Coeff (CL)', 'Drag Coeff (CD)', 'Efficiency (L/D)', 'Lift Force (kN)', 'Drag Force (kN)', 'Flow State'];
-      c2.fillStyle = '#1e293b';
-      c2.fillRect(48, 1134, 1128, 38);
-      headers.forEach((h, i) => {
-        c2.fillStyle = '#38bdf8';
-        c2.font = 'bold 13px Consolas, monospace';
-        c2.fillText(h, 64 + i * 160, 1158);
-      });
-
-      polarData.slice(0, 8).forEach((pt, idx) => {
+      c2.fillStyle = '#070b14'; c2.fillRect(0, 0, 1224, 1584);
+      c2.fillStyle = '#0f172a'; c2.fillRect(0, 0, 1224, 96);
+      c2.fillStyle = '#10b981'; c2.fillRect(0, 93, 1224, 3);
+      c2.fillStyle = '#f8fafc'; c2.font = 'bold 26px Segoe UI, sans-serif';
+      c2.fillText('3. POLARS & SOLVER PREVIEW', 48, 58);
+      c2.drawImage(polarImg, 48, 128, 1128, 460);
+      c2.drawImage(resImg, 48, 616, 1128, 460);
+      c2.fillStyle = '#e2e8f0'; c2.font = 'bold 18px Segoe UI, sans-serif';
+      c2.fillText('4. ANGLE-OF-ATTACK POLAR TABLE', 48, 1118);
+      const headers = ['AoA (deg)', 'CL', 'CD', 'L/D', 'Lift (kN)', 'Drag (kN)', 'Flow state'];
+      c2.fillStyle = '#1e293b'; c2.fillRect(48, 1134, 1128, 38);
+      headers.forEach((hh, i) => { c2.fillStyle = '#38bdf8'; c2.font = 'bold 13px Consolas, monospace'; c2.fillText(hh, 64 + i * 160, 1158); });
+      polarData.filter((p) => [-3, 0, 3, 6, 9, 12, 15, 18].includes(p.aoa)).forEach((pt, idx) => {
         const ry = 1172 + idx * 42;
-        c2.fillStyle = idx % 2 === 0 ? '#0f172a' : '#0b1120';
-        c2.fillRect(48, ry, 1128, 42);
-        const lForce = (( aero.dynamicPressure * refArea * pt.CL ) / 1000).toFixed(2);
-        const dForce = (( aero.dynamicPressure * refArea * pt.CD ) / 1000).toFixed(2);
-        const stateStr = Math.abs(pt.aoa) > aero.geom.stallAoa ? 'Post-Stall Separated' : 'Attached Flow';
-        const vals = [`${pt.aoa}°`, pt.CL.toFixed(3), pt.CD.toFixed(4), pt.LD.toFixed(2), `${lForce} kN`, `${dForce} kN`, stateStr];
-        vals.forEach((v, i) => {
-          c2.fillStyle = i === 3 ? '#34d399' : '#e2e8f0';
-          c2.font = '13px Consolas, monospace';
-          c2.fillText(v, 64 + i * 160, ry + 26);
-        });
+        c2.fillStyle = idx % 2 === 0 ? '#0f172a' : '#0b1120'; c2.fillRect(48, ry, 1128, 42);
+        const vals = [`${pt.aoa}`, pt.CL.toFixed(3), pt.CD.toFixed(4), pt.LD.toFixed(2), ((aero.dynamicPressure * aero.Sref * pt.CL) / 1000).toFixed(3), ((aero.dynamicPressure * aero.Sref * pt.CD) / 1000).toFixed(3), pt.aoa > aero.aStallDeg ? 'Separated' : 'Attached'];
+        vals.forEach((v, i) => { c2.fillStyle = i === 3 ? '#34d399' : '#e2e8f0'; c2.font = '13px Consolas, monospace'; c2.fillText(v, 64 + i * 160, ry + 26); });
       });
+      c2.fillStyle = '#64748b'; c2.font = '13px Consolas, monospace';
+      c2.fillText('Page 2 of 2 — residual plot is a solver preview, not a converged Fluent run.', 48, 1545);
 
-      c2.fillStyle = '#64748b';
-      c2.font = '13px Consolas, monospace';
-      c2.fillText('Page 2 of 2 — Generated by AeroFlow MCP Studio (PyFluent + FastMCP)', 48, 1545);
-
-      const pdfBlob = buildStandalonePDFBlob([
-        p1.toDataURL('image/jpeg', 0.92),
-        p2.toDataURL('image/jpeg', 0.92)
-      ]);
+      const pdfBlob = buildStandalonePDFBlob([p1.toDataURL('image/jpeg', 0.92), p2.toDataURL('image/jpeg', 0.92)]);
       const url = URL.createObjectURL(pdfBlob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `AeroFlow_CFD_Report_${cadFileName.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+      a.download = `AeroFlow_Report_${cadFileName.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
     } finally {
       setIsGeneratingPdf(false);
     }
   };
 
-  // ============================================================================
-  // 8. NATURAL LANGUAGE MCP AGENT PARSER
-  // ============================================================================
-  const handleSendPrompt = async (customPrompt) => {
-    const promptText = (customPrompt ?? chatInput).trim();
-    if (!promptText) return;
-    if (!customPrompt) setChatInput('');
-
-    const userTime = new Date().toLocaleTimeString();
-    setAgentMessages((prev) => [...prev, { role: 'user', text: promptText, time: userTime }]);
-
-    const lower = promptText.toLowerCase();
-    let nextMach = mach;
-    let nextAoa = aoa;
-    let nextAlt = altitude;
-    let nextGeom = geometry;
-    let nextTurb = turbulence;
-
-    const machMatch = lower.match(/mach\s*([0-9]+(?:\.[0-9]+)?)/i) || lower.match(/\bm\s*([0-9]+\.[0-9]+)/i);
-    if (machMatch) nextMach = Math.min(3.0, Math.max(0.05, parseFloat(machMatch[1])));
-    else if (lower.includes('supersonic')) nextMach = 1.65;
-    else if (lower.includes('transonic')) nextMach = 0.84;
-    else if (lower.includes('landing') || lower.includes('subsonic')) nextMach = 0.22;
-
-    const aoaMatch = lower.match(/(-?[0-9]+(?:\.[0-9]+)?)\s*(?:deg|°|\baoa\b)/i) || lower.match(/aoa\s*(?:of\s*)?(-?[0-9]+(?:\.[0-9]+)?)/i);
-    if (aoaMatch) nextAoa = Math.min(25, Math.max(-10, parseFloat(aoaMatch[1])));
-    else if (lower.includes('stall') || lower.includes('high alpha')) nextAoa = 15.0;
-
-    const altMatch = lower.match(/([0-9]+(?:,[0-9]{3})?)\s*(?:m\b|meters)/i);
-    if (altMatch) nextAlt = Math.min(25000, Math.max(0, parseFloat(altMatch[1].replace(',', ''))));
-
-    if (lower.includes('bwb') || lower.includes('blended')) nextGeom = 'bwb_uav';
-    else if (lower.includes('drone') || lower.includes('male')) nextGeom = 'male_drone';
-    else if (lower.includes('airliner') || lower.includes('transport') || lower.includes('commercial')) nextGeom = 'commercial_wing';
-    else if (lower.includes('delta') || lower.includes('fighter')) nextGeom = 'delta_jet';
-
-    if (lower.includes('spalart')) nextTurb = 'spalart-allmaras';
-    else if (lower.includes('sst') || lower.includes('omega')) nextTurb = 'k-omega-sst';
-
-    setMach(nextMach);
-    setAoa(nextAoa);
-    setAltitude(nextAlt);
-    setGeometry(nextGeom);
-    setTurbulence(nextTurb);
-
-    const updatedAero = computeAerodynamicsAndMesh({
-      mach: nextMach,
-      aoa: nextAoa,
-      sideslip,
-      altitude: nextAlt,
-      chord,
-      refArea,
-      targetYPlus,
-      prismLayers,
-      meshDensity,
-      geometryKey: nextGeom,
-      customGeomSpec
-    });
-
-    const summaryReply = `Configured ${updatedAero.geom.name} at Mach ${nextMach.toFixed(2)}, AoA ${nextAoa.toFixed(1)}°, Altitude ${nextAlt.toLocaleString()}m. Auto-selected ${updatedAero.solverType} with Δy₁ = ${updatedAero.firstLayerHeightUm.toFixed(1)} μm (y⁺=${targetYPlus}). Converged L/D = ${updatedAero.LD.toFixed(2)} (CL = ${updatedAero.CL.toFixed(3)}, CD = ${updatedAero.CD.toFixed(4)}).`;
-
-    setAgentMessages((prev) => [
-      ...prev,
-      { role: 'assistant', text: summaryReply, time: new Date().toLocaleTimeString() }
-    ]);
-    triggerAutomatedCFDRun('MCP Agent Tool Call');
+  // ==========================================================================
+  // 12. UI
+  // ==========================================================================
+  const fileInputRef = useRef(null);
+  const onDrop = (e) => {
+    e.preventDefault();
+    setDragOver(false);
+    const f = e.dataTransfer?.files?.[0];
+    if (f) handleFile(f);
   };
-
-  const copyPythonToClipboard = () => {
-    navigator.clipboard.writeText(pyFluentScript);
-    setCopiedCode(true);
-    setTimeout(() => setCopiedCode(false), 2000);
-  };
+  const dash = (v, d = 3) => (aero.hasModel && Number.isFinite(v) ? v.toFixed(d) : '—');
+  const layerBtn = (on, set, label, onCls) => (
+    <button
+      onClick={() => set(!on)}
+      className={`px-2 py-1 rounded text-[11px] font-mono cursor-pointer transition-all border ${on ? onCls : 'text-slate-400 hover:text-slate-200 border-transparent'}`}
+    >
+      {label}
+    </button>
+  );
+  const cpMinLegend = aero.hasModel ? -Math.min(4, Math.max(1.2, 0.9 + 1.4 * Math.abs(aero.CL) / Math.sqrt(Math.max(Math.abs(1 - mach * mach), 0.12)))) : -1.5;
+  const cpMaxLegend = mach > 0.05 ? (Math.pow(1 + 0.2 * mach * mach, 3.5) - 1) / (0.7 * mach * mach) : 1;
+  const tooltipStyle = { backgroundColor: '#090d18', borderColor: '#1e293b', fontSize: '11px' };
+  const geomStats = an ? [
+    ['Span b', `${(an.ref.b * metersPerUnit).toFixed(3)} m`],
+    ['Length', `${(an.length * metersPerUnit).toFixed(3)} m`],
+    ['Height', `${(an.height * metersPerUnit).toFixed(3)} m`],
+    ['S_ref (auto)', `${(an.ref.S * metersPerUnit ** 2).toFixed(4)} m²`],
+    ['MAC (auto)', `${(an.ref.c * metersPerUnit).toFixed(4)} m`],
+    ['Aspect ratio', aero.ARref.toFixed(2)],
+    ['Sweep c/4', `${an.ref.sweepDeg.toFixed(1)}°`],
+    ['t/c (outboard)', `${(an.ref.tc * 100).toFixed(1)}%`],
+    ['Wetted area', `${(an.wetArea * metersPerUnit ** 2).toFixed(3)} m²`],
+    ['Volume', `${(an.volume * metersPerUnit ** 3).toExponential(2)} m³`],
+    ['Taper λ', an.ref.taper.toFixed(2)],
+    ['VLM panels', an.nPanels]
+  ] : [];
 
   return (
     <div className="min-h-screen bg-[#060911] text-slate-100 flex flex-col font-sans selection:bg-cyan-500/30">
-      {/* TOP NAVIGATION & TELEMETRY HEADER */}
+      {/* HEADER */}
       <header className="border-b border-slate-800/80 bg-[#090d18]/90 backdrop-blur-md px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 z-20">
         <div className="flex items-center gap-3">
           <div className="w-9 h-9 rounded-lg bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20">
@@ -2867,806 +2753,504 @@ export default function App() {
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="text-base font-bold tracking-tight text-white">
-                AeroFlow <span className="text-cyan-400">MCP</span>
-              </h1>
-              <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-                PyFluent v25.1 · FastMCP
-              </span>
+              <h1 className="text-base font-bold tracking-tight text-white">AeroFlow <span className="text-cyan-400">MCP</span></h1>
+              <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">PyFluent · FastMCP</span>
             </div>
-            <p className="text-xs text-slate-400">
-              Zero-GUI-Bloat Automated Ansys Fluent External Aerodynamics Studio
-            </p>
+            <p className="text-xs text-slate-400">Upload-driven external aerodynamics: live VLM estimate + automated Ansys Fluent setup</p>
           </div>
         </div>
-
-        {/* Live MCP Server & Solver Status Badges */}
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-900/90 border border-slate-800 text-xs font-mono">
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            <span className="text-slate-400">MCP DAEMON:</span>
-            <span className="text-emerald-400 font-semibold">CONNECTED (stdio://pyfluent)</span>
+            <span className={`w-2 h-2 rounded-full ${an ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`} />
+            <span className="text-slate-400">MODEL:</span>
+            <span className={an ? 'text-emerald-400 font-semibold' : 'text-slate-400'}>{an ? `${model.triangles.toLocaleString()} tris` : 'none loaded'}</span>
           </div>
-
           <div className="hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-900/90 border border-slate-800 text-xs font-mono">
             <Cpu className="w-3.5 h-3.5 text-cyan-400" />
             <span className="text-slate-400">SOLVER:</span>
-            <span className="text-amber-300">
-              {mach < 0.3 ? 'PRESSURE-COUPLED' : 'COMPRESSIBLE (IDEAL GAS)'}
-            </span>
+            <span className="text-amber-300">{mach < 0.3 ? 'PRESSURE-COUPLED' : 'DENSITY-BASED'}</span>
           </div>
-
-          <button
-            onClick={openAndGenerateReportPreview}
-            className="flex items-center gap-2 px-3.5 py-2 rounded-lg font-semibold text-xs bg-slate-800/90 hover:bg-slate-700 text-cyan-300 border border-cyan-500/40 shadow-md transition-all cursor-pointer"
-          >
-            <FileText className="w-3.5 h-3.5 text-cyan-400" />
-            Export PDF Report
+          <button onClick={openAndGenerateReportPreview} disabled={!an} className="flex items-center gap-2 px-3.5 py-2 rounded-lg font-semibold text-xs bg-slate-800/90 hover:bg-slate-700 text-cyan-300 border border-cyan-500/40 disabled:opacity-40 cursor-pointer">
+            <FileText className="w-3.5 h-3.5 text-cyan-400" /> Export PDF Report
           </button>
-
           <button
             onClick={() => triggerAutomatedCFDRun('One-Click Solve')}
             disabled={isSimulating}
-            className={`flex items-center gap-2 px-4 py-2 rounded-lg font-semibold text-xs transition-all shadow-lg cursor-pointer ${
-              isSimulating
-                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                : 'bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 hover:from-cyan-400 hover:to-blue-500 shadow-cyan-500/20'
-            }`}
+            className={`flex items-center gap-2 px-4 py-2 rounded-lg font-semibold text-xs transition-all shadow-lg cursor-pointer ${isSimulating ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40' : 'bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 hover:from-cyan-400 hover:to-blue-500'}`}
           >
-            {isSimulating ? (
-              <>
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                Solving PyFluent ({progressIter}/{iterations})...
-              </>
-            ) : (
-              <>
-                <Play className="w-3.5 h-3.5 fill-current" />
-                Launch Automated CFD via MCP
-              </>
-            )}
+            {isSimulating ? (<><RefreshCw className="w-3.5 h-3.5 animate-spin" /> Dispatching ({progressIter}/{iterations})…</>) : (<><Play className="w-3.5 h-3.5 fill-current" /> Launch CFD via MCP</>)}
           </button>
         </div>
       </header>
 
-      {/* MAIN 3-COLUMN ENGINEERING WORKSPACE */}
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-3 p-3 overflow-hidden">
-        {/* LEFT PANEL: FLIGHT CONDITIONS, GEOMETRY & AUTOMATED MESHING (3 COLS) */}
+        {/* LEFT PANEL */}
         <aside className="lg:col-span-3 flex flex-col gap-3 overflow-y-auto pr-1 max-h-[calc(100vh-76px)]">
-          {/* Card 1: Airframe Geometry & CAD Dropzone */}
-          <div className="bg-[#0b101e] border border-slate-800/90 rounded-xl p-3.5 shadow-inner">
+          {/* Card 1: Model */}
+          <div className="bg-[#0b101e] border border-slate-800/90 rounded-xl p-3.5">
             <div className="flex items-center justify-between mb-2.5">
-              <span className="text-xs font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5">
-                <Box className="w-3.5 h-3.5" /> 1. Airframe Geometry
-              </span>
-              <label className="text-[11px] font-mono text-cyan-300 hover:text-cyan-200 cursor-pointer flex items-center gap-1 bg-cyan-500/10 px-2 py-1 rounded border border-cyan-500/30">
-                <Upload className="w-3 h-3" /> Upload STL/OBJ/STEP
-                <input
-                  type="file"
-                  accept=".step,.stp,.stl,.iges,.igs,.obj,.ply"
-                  onChange={handleCadUpload}
-                  className="hidden"
-                />
-              </label>
+              <span className="text-xs font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5"><Box className="w-3.5 h-3.5" /> 1. Your Aircraft</span>
+              <button onClick={() => fileInputRef.current?.click()} className="text-[11px] font-mono text-cyan-300 hover:text-cyan-200 cursor-pointer flex items-center gap-1 bg-cyan-500/10 px-2 py-1 rounded border border-cyan-500/30">
+                <Upload className="w-3 h-3" /> {model ? 'Replace' : 'Upload'}
+              </button>
+              <input ref={fileInputRef} type="file" accept=".stl,.obj,.ply,.step,.stp,.iges,.igs" className="hidden" onChange={(e) => { handleFile(e.target.files?.[0]); e.target.value = ''; }} />
             </div>
 
-            {customCadData && (
+            {!model && (
               <div
-                onClick={() => setGeometry('custom_cad')}
-                className={`mb-2 p-2.5 rounded-lg border transition-all cursor-pointer ${
-                  geometry === 'custom_cad'
-                    ? 'bg-emerald-500/15 border-emerald-400/70 text-emerald-200'
-                    : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:border-slate-700'
-                }`}
+                onClick={() => fileInputRef.current?.click()}
+                onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={onDrop}
+                className={`cursor-pointer rounded-lg border-2 border-dashed p-5 text-center transition-all ${dragOver ? 'border-cyan-400 bg-cyan-500/10' : 'border-slate-700 hover:border-cyan-500/50 bg-slate-950/40'}`}
               >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-emerald-300 truncate">
-                    3D CAD: {customCadData.fileName}
-                  </span>
-                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
-                    LIVE IN 3D
-                  </span>
-                </div>
-                <div className="text-[10px] font-mono text-slate-300 mt-1">
-                  {customCadData.format} · {customCadData.triangles.toLocaleString()} Tris ·{' '}
-                  {customCadData.vertices.toLocaleString()} Verts
-                </div>
-                <div className="text-[10px] font-mono text-cyan-300 mt-0.5">
-                  BBox: {customCadData.dims.lengthM}m × {customCadData.dims.spanM}m × {customCadData.dims.heightM}m · S_ref={customCadData.refArea}m²
-                </div>
-                <div className="flex items-center gap-1 mt-2 pt-1.5 border-t border-emerald-500/20">
-                  <span className="text-[9px] font-mono text-slate-400 mr-auto">Align CAD Axes:</span>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleRotateCustomCad('x');
-                    }}
-                    className="px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-[9px] font-mono text-cyan-300 border border-slate-700 cursor-pointer"
-                  >
-                    Rot X 90°
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleRotateCustomCad('y');
-                    }}
-                    className="px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-[9px] font-mono text-cyan-300 border border-slate-700 cursor-pointer"
-                  >
-                    Rot Y 90°
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleRotateCustomCad('z');
-                    }}
-                    className="px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-[9px] font-mono text-cyan-300 border border-slate-700 cursor-pointer"
-                  >
-                    Rot Z 90°
-                  </button>
-                </div>
+                <Upload className="w-6 h-6 mx-auto text-cyan-400 mb-2" />
+                <div className="text-xs font-semibold text-slate-200">Drop a model or click to browse</div>
+                <div className="text-[10px] font-mono text-slate-400 mt-1">STL (binary/ASCII) · OBJ · PLY — any size</div>
               </div>
             )}
 
-            <div className="grid grid-cols-2 gap-1.5">
-              {Object.values(PRESET_GEOMETRIES).map((item) => (
-                <button
-                  key={item.id}
-                  onClick={() => selectGeometryPreset(item.id)}
-                  className={`text-left p-2 rounded-lg border transition-all cursor-pointer ${
-                    geometry === item.id
-                      ? 'bg-cyan-500/15 border-cyan-400/70 text-white shadow-sm'
-                      : 'bg-slate-900/60 border-slate-800/80 text-slate-400 hover:border-slate-700'
-                  }`}
-                >
-                  <div className="text-xs font-semibold truncate">{item.name}</div>
-                  <div className="text-[10px] font-mono text-slate-400 mt-0.5">
-                    AR {item.aspectRatio} · S {item.refArea}m²
+            {loadError && (
+              <div className="mt-2 p-2 rounded-lg bg-rose-500/10 border border-rose-500/40 text-[11px] text-rose-200 flex gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" /> <span>{loadError}</span>
+              </div>
+            )}
+
+            {model && (
+              <div className="space-y-2.5">
+                <div className="p-2.5 rounded-lg border bg-emerald-500/10 border-emerald-500/50">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-emerald-300 truncate">{model.fileName}</span>
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 shrink-0">FULL RES</span>
                   </div>
-                </button>
-              ))}
-            </div>
+                  <div className="text-[10px] font-mono text-slate-300 mt-1">{model.format} · {model.triangles.toLocaleString()} tris · {model.fileMB.toFixed(1)} MB</div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="text-[10px] text-slate-400">
+                    File units
+                    <select value={units} onChange={(e) => setUnits(e.target.value)} className="mt-1 w-full bg-slate-900 border border-slate-800 rounded px-2 py-1 text-[11px] font-mono text-white">
+                      <option value="auto">Auto ({UNIT_LABELS[model.guessedUnits]})</option>
+                      {Object.keys(UNIT_SCALE).map((u) => <option key={u} value={u}>{UNIT_LABELS[u]}</option>)}
+                    </select>
+                  </label>
+                  <div className="text-[10px] text-slate-400">
+                    Align (nose → wind)
+                    <div className="mt-1 grid grid-cols-3 gap-1">
+                      <button onClick={() => reorient('y', 2)} title="Flip nose/tail" className="px-1 py-1 rounded bg-slate-900 hover:bg-slate-800 text-[10px] font-mono text-cyan-300 border border-slate-700 cursor-pointer">Nose↔</button>
+                      <button onClick={() => reorient('x', 2)} title="Flip upside-down" className="px-1 py-1 rounded bg-slate-900 hover:bg-slate-800 text-[10px] font-mono text-cyan-300 border border-slate-700 cursor-pointer">Up↕</button>
+                      <button onClick={() => reorient('y', 1)} title="Rotate 90° about vertical" className="px-1 py-1 rounded bg-slate-900 hover:bg-slate-800 text-[10px] font-mono text-cyan-300 border border-slate-700 cursor-pointer">Yaw90</button>
+                      <button onClick={() => reorient('x', 1)} title="Rotate 90° about length axis" className="px-1 py-1 rounded bg-slate-900 hover:bg-slate-800 text-[10px] font-mono text-cyan-300 border border-slate-700 cursor-pointer">Roll90</button>
+                      <button onClick={() => reorient('z', 1)} title="Rotate 90° about span axis" className="px-1 py-1 rounded bg-slate-900 hover:bg-slate-800 text-[10px] font-mono text-cyan-300 border border-slate-700 cursor-pointer col-span-2">Pitch90</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="text-[10px] text-slate-400">
+                    S_ref (m²) <span className="text-slate-500">blank = auto</span>
+                    <input value={sRefInput} onChange={(e) => setSRefInput(e.target.value)} placeholder={(an.ref.S * metersPerUnit ** 2).toFixed(4)} className="mt-1 w-full bg-slate-900 border border-slate-800 rounded px-2 py-1 text-[11px] font-mono text-white placeholder-slate-500" />
+                  </label>
+                  <label className="text-[10px] text-slate-400">
+                    c_ref (m) <span className="text-slate-500">blank = auto</span>
+                    <input value={cRefInput} onChange={(e) => setCRefInput(e.target.value)} placeholder={(an.ref.c * metersPerUnit).toFixed(4)} className="mt-1 w-full bg-slate-900 border border-slate-800 rounded px-2 py-1 text-[11px] font-mono text-white placeholder-slate-500" />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-2 gap-x-3 gap-y-1 bg-slate-950/70 border border-slate-800 rounded-lg p-2">
+                  {geomStats.map(([k, v]) => (
+                    <div key={k} className="flex justify-between text-[10px] font-mono">
+                      <span className="text-slate-500">{k}</span><span className="text-slate-200">{v}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
-          {/* Card 2: One-Click Flight Regime Presets */}
+          {/* Card 2: Flight regimes */}
           <div className="bg-[#0b101e] border border-slate-800/90 rounded-xl p-3.5">
-            <span className="text-xs font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5 mb-2.5">
-              <Compass className="w-3.5 h-3.5" /> 2. One-Click Flight Regimes
-            </span>
+            <span className="text-xs font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5 mb-2.5"><Compass className="w-3.5 h-3.5" /> 2. One-Click Flight Regimes</span>
             <div className="grid grid-cols-2 gap-1.5">
-              {FLIGHT_REGIME_PRESETS.map((preset) => (
-                <button
-                  key={preset.id}
-                  onClick={() => applyRegimePreset(preset)}
-                  className="text-left p-2 rounded-lg bg-slate-900/80 hover:bg-slate-800/90 border border-slate-800 hover:border-cyan-500/40 transition-all cursor-pointer group"
-                >
-                  <div className="text-xs font-semibold text-slate-200 group-hover:text-cyan-300">
-                    {preset.label}
-                  </div>
-                  <div className="text-[10px] font-mono text-cyan-400/90">{preset.badge}</div>
+              {FLIGHT_REGIME_PRESETS.map((p) => (
+                <button key={p.id} onClick={() => applyRegimePreset(p)} className="text-left p-2 rounded-lg bg-slate-900/80 hover:bg-slate-800/90 border border-slate-800 hover:border-cyan-500/40 transition-all cursor-pointer group">
+                  <div className="text-xs font-semibold text-slate-200 group-hover:text-cyan-300">{p.label}</div>
+                  <div className="text-[10px] font-mono text-cyan-400/90">{p.badge}</div>
                 </button>
               ))}
             </div>
           </div>
 
-          {/* Card 3: Freestream Flight Conditions + Live ISA Readout */}
+          {/* Card 3: Freestream */}
           <div className="bg-[#0b101e] border border-slate-800/90 rounded-xl p-3.5 space-y-3">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5">
-                <Sliders className="w-3.5 h-3.5" /> 3. Freestream & ISA Conditions
-              </span>
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-900 text-slate-300 border border-slate-800">
-                V∞ = {aero.velocity.toFixed(1)} m/s
-              </span>
+              <span className="text-xs font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5"><Sliders className="w-3.5 h-3.5" /> 3. Freestream & ISA</span>
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-900 text-slate-300 border border-slate-800">V∞ = {aero.velocity.toFixed(1)} m/s</span>
             </div>
-
             <div>
               <div className="flex justify-between text-xs mb-1">
-                <span className="text-slate-300">Mach Number (M∞)</span>
-                <span className="font-mono font-bold text-cyan-400">
-                  M {mach.toFixed(2)} <span className="text-[10px] text-slate-400">({aero.regimeLabel.split(' ')[0]})</span>
-                </span>
+                <span className="text-slate-300">Mach (M∞)</span>
+                <span className="font-mono font-bold text-cyan-400">M {mach.toFixed(2)} <span className="text-[10px] text-slate-400">({aero.regimeLabel.split(' ')[0]})</span></span>
               </div>
-              <input
-                type="range"
-                min="0.08"
-                max="2.50"
-                step="0.02"
-                value={mach}
-                onChange={(e) => setMach(parseFloat(e.target.value))}
-                className="w-full accent-cyan-400 h-1.5 bg-slate-800 rounded-lg cursor-pointer"
-              />
+              <input type="range" min="0.05" max="2.5" step="0.01" value={mach} onChange={(e) => setMach(parseFloat(e.target.value))} className="w-full accent-cyan-400 h-1.5 bg-slate-800 rounded-lg cursor-pointer" />
             </div>
-
             <div>
               <div className="flex justify-between text-xs mb-1">
                 <span className="text-slate-300">Angle of Attack (α)</span>
-                <span className="font-mono font-bold text-cyan-400">{aoa.toFixed(1)}°</span>
+                <span className="font-mono font-bold text-cyan-400">{aoa.toFixed(1)}°{aero.hasModel && aero.stallSigma > 0.5 && <span className="ml-1 text-[10px] text-rose-400">STALLED</span>}</span>
               </div>
-              <input
-                type="range"
-                min="-6.0"
-                max="22.0"
-                step="0.5"
-                value={aoa}
-                onChange={(e) => setAoa(parseFloat(e.target.value))}
-                className="w-full accent-cyan-400 h-1.5 bg-slate-800 rounded-lg cursor-pointer"
-              />
+              <input type="range" min="-6" max="22" step="0.5" value={aoa} onChange={(e) => setAoa(parseFloat(e.target.value))} className="w-full accent-cyan-400 h-1.5 bg-slate-800 rounded-lg cursor-pointer" />
             </div>
-
             <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <div className="flex justify-between text-[11px] mb-1">
-                  <span className="text-slate-400">Sideslip (β)</span>
-                  <span className="font-mono text-slate-200">{sideslip.toFixed(1)}°</span>
-                </div>
-                <input
-                  type="range"
-                  min="-12.0"
-                  max="12.0"
-                  step="0.5"
-                  value={sideslip}
-                  onChange={(e) => setSideslip(parseFloat(e.target.value))}
-                  className="w-full accent-cyan-400 h-1.5 bg-slate-800 rounded-lg cursor-pointer"
-                />
+                <div className="flex justify-between text-[11px] mb-1"><span className="text-slate-400">Sideslip (β)</span><span className="font-mono text-slate-200">{sideslip.toFixed(1)}°</span></div>
+                <input type="range" min="-12" max="12" step="0.5" value={sideslip} onChange={(e) => setSideslip(parseFloat(e.target.value))} className="w-full accent-cyan-400 h-1.5 bg-slate-800 rounded-lg cursor-pointer" />
               </div>
-
               <div>
-                <div className="flex justify-between text-[11px] mb-1">
-                  <span className="text-slate-400">Altitude</span>
-                  <span className="font-mono text-slate-200">{altitude.toLocaleString()} m</span>
-                </div>
-                <input
-                  type="range"
-                  min="0"
-                  max="20000"
-                  step="250"
-                  value={altitude}
-                  onChange={(e) => setAltitude(parseFloat(e.target.value))}
-                  className="w-full accent-cyan-400 h-1.5 bg-slate-800 rounded-lg cursor-pointer"
-                />
+                <div className="flex justify-between text-[11px] mb-1"><span className="text-slate-400">Altitude</span><span className="font-mono text-slate-200">{altitude.toLocaleString()} m</span></div>
+                <input type="range" min="0" max="20000" step="250" value={altitude} onChange={(e) => setAltitude(parseFloat(e.target.value))} className="w-full accent-cyan-400 h-1.5 bg-slate-800 rounded-lg cursor-pointer" />
               </div>
             </div>
-
             <div className="grid grid-cols-3 gap-1.5 pt-1">
-              <div className="bg-slate-950/80 border border-slate-800/80 rounded-lg p-2">
-                <div className="text-[10px] text-slate-400">STATIC PRESS</div>
-                <div className="text-xs font-mono font-semibold text-slate-200">
-                  {(aero.pressure / 1000).toFixed(2)} kPa
+              {[
+                ['STATIC PRESS', `${(aero.pressure / 1000).toFixed(2)} kPa`],
+                ['TEMP (ISA)', `${aero.temperature.toFixed(1)} K`],
+                ['DENSITY ρ∞', `${aero.density.toFixed(3)} kg/m³`],
+                ['SOUND SPEED', `${aero.speedOfSound.toFixed(1)} m/s`],
+                ['DYN. PRESS q', `${(aero.dynamicPressure / 1000).toFixed(2)} kPa`],
+                ['Re (c_ref)', aero.reynolds.toExponential(2)]
+              ].map(([k, v], i) => (
+                <div key={k} className={`bg-slate-950/80 border rounded-lg p-2 ${i === 5 ? 'border-cyan-500/30' : 'border-slate-800/80'}`}>
+                  <div className={`text-[10px] ${i === 5 ? 'text-cyan-400' : 'text-slate-400'}`}>{k}</div>
+                  <div className={`text-xs font-mono font-semibold ${i === 5 ? 'text-cyan-300' : 'text-slate-200'}`}>{v}</div>
                 </div>
-              </div>
-              <div className="bg-slate-950/80 border border-slate-800/80 rounded-lg p-2">
-                <div className="text-[10px] text-slate-400">TEMP (ISA)</div>
-                <div className="text-xs font-mono font-semibold text-slate-200">
-                  {aero.temperature.toFixed(1)} K
-                </div>
-              </div>
-              <div className="bg-slate-950/80 border border-slate-800/80 rounded-lg p-2">
-                <div className="text-[10px] text-slate-400">DENSITY ρ∞</div>
-                <div className="text-xs font-mono font-semibold text-slate-200">
-                  {aero.density.toFixed(3)} kg/m³
-                </div>
-              </div>
-              <div className="bg-slate-950/80 border border-slate-800/80 rounded-lg p-2">
-                <div className="text-[10px] text-slate-400">SOUND SPEED</div>
-                <div className="text-xs font-mono font-semibold text-slate-200">
-                  {aero.speedOfSound.toFixed(1)} m/s
-                </div>
-              </div>
-              <div className="bg-slate-950/80 border border-slate-800/80 rounded-lg p-2">
-                <div className="text-[10px] text-slate-400">VISCOSITY μ</div>
-                <div className="text-xs font-mono font-semibold text-slate-200">
-                  {aero.mu.toExponential(2)}
-                </div>
-              </div>
-              <div className="bg-slate-950/80 border border-cyan-500/30 rounded-lg p-2">
-                <div className="text-[10px] text-cyan-400">CHORD Re</div>
-                <div className="text-xs font-mono font-bold text-cyan-300">
-                  {aero.reynolds.toExponential(2)}
-                </div>
-              </div>
+              ))}
             </div>
           </div>
 
-          {/* Card 4: Automated Poly-Hexcore Meshing & y+ Calculator */}
+          {/* Card 4: Mesh */}
           <div className="bg-[#0b101e] border border-slate-800/90 rounded-xl p-3.5 space-y-2.5">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5">
-                <Layers className="w-3.5 h-3.5" /> 4. Poly-Hexcore Mesh & y⁺
-              </span>
-              <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/30">
-                ~{aero.meshSpec.estMin} min
-              </span>
+              <span className="text-xs font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5"><Layers className="w-3.5 h-3.5" /> 4. Fluent Mesh & y⁺</span>
+              <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/30">~{aero.meshSpec.estMin} min</span>
             </div>
-
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="text-[11px] text-slate-400 block mb-1">Target Wall y⁺</label>
-                <select
-                  value={targetYPlus}
-                  onChange={(e) => setTargetYPlus(parseFloat(e.target.value))}
-                  className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white focus:border-cyan-400 outline-none"
-                >
-                  <option value={0.8}>y⁺ = 0.8 (Sublayer Resolved)</option>
-                  <option value={1.0}>y⁺ = 1.0 (LES / k-ω SST Ideal)</option>
-                  <option value={5.0}>y⁺ = 5.0 (Buffer Layer)</option>
-                  <option value={30.0}>y⁺ = 30.0 (Wall Function)</option>
+                <select value={targetYPlus} onChange={(e) => setTargetYPlus(parseFloat(e.target.value))} className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1.5 text-xs font-mono text-white">
+                  <option value={0.8}>y⁺ = 0.8</option>
+                  <option value={1.0}>y⁺ = 1.0 (SST)</option>
+                  <option value={5.0}>y⁺ = 5.0</option>
+                  <option value={30.0}>y⁺ = 30 (wall fn)</option>
                 </select>
               </div>
-
               <div>
-                <label className="text-[11px] text-slate-400 block mb-1">Turbulence Model</label>
-                <select
-                  value={turbulence}
-                  onChange={(e) => setTurbulence(e.target.value)}
-                  className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white focus:border-cyan-400 outline-none"
-                >
-                  <option value="k-omega-sst">k-ω SST (Aero Standard)</option>
-                  <option value="spalart-allmaras">Spalart-Allmaras (1-Eq)</option>
+                <label className="text-[11px] text-slate-400 block mb-1">Turbulence</label>
+                <select value={turbulence} onChange={(e) => setTurbulence(e.target.value)} className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1.5 text-xs font-mono text-white">
+                  <option value="k-omega-sst">k-ω SST</option>
+                  <option value="spalart-allmaras">Spalart-Allmaras</option>
                   <option value="k-epsilon-realizable">Realizable k-ε</option>
                 </select>
               </div>
             </div>
-
             <div className="grid grid-cols-4 gap-1">
-              {['coarse', 'medium', 'fine', 'ultra'].map((dens) => (
-                <button
-                  key={dens}
-                  onClick={() => setMeshDensity(dens)}
-                  className={`py-1.5 rounded text-[11px] font-mono uppercase cursor-pointer border transition-all ${
-                    meshDensity === dens
-                      ? 'bg-cyan-500/20 border-cyan-400 text-cyan-300 font-bold'
-                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {dens}
-                </button>
+              {['coarse', 'medium', 'fine', 'ultra'].map((d) => (
+                <button key={d} onClick={() => setMeshDensity(d)} className={`py-1.5 rounded text-[11px] font-mono uppercase cursor-pointer border ${meshDensity === d ? 'bg-cyan-500/20 border-cyan-400 text-cyan-300 font-bold' : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'}`}>{d}</button>
               ))}
             </div>
-
             <div className="bg-slate-950/90 border border-slate-800 rounded-lg p-2.5 flex items-center justify-between">
               <div>
-                <div className="text-[10px] text-slate-400 uppercase">1st Prism Layer Height (Δy₁)</div>
-                <div className="text-sm font-mono font-bold text-cyan-300">
-                  {aero.firstLayerHeightUm.toFixed(2)} μm{' '}
-                  <span className="text-[11px] font-normal text-slate-400">
-                    ({prismLayers} layers · {aero.totalBLThicknessMm.toFixed(1)} mm BL)
-                  </span>
-                </div>
+                <div className="text-[10px] text-slate-400 uppercase">1st layer Δy₁</div>
+                <div className="text-sm font-mono font-bold text-cyan-300">{aero.firstLayerHeightUm.toFixed(2)} µm <span className="text-[11px] font-normal text-slate-400">({prismLayers} layers · {aero.totalBLThicknessMm.toFixed(1)} mm)</span></div>
               </div>
               <div className="text-right">
                 <div className="text-[10px] text-slate-400 uppercase">Poly-Hexcore</div>
-                <div className="text-xs font-mono font-semibold text-white">
-                  {(aero.totalCells / 1e6).toFixed(2)}M cells
-                </div>
+                <div className="text-xs font-mono font-semibold text-white">{(aero.totalCells / 1e6).toFixed(2)}M</div>
               </div>
             </div>
           </div>
         </aside>
 
-        {/* CENTER PANEL: CLEAN ANSYS 3D VIEWPORT & TELEMETRY (5 COLS) */}
-        <main className="lg:col-span-5 flex flex-col gap-3 max-h-[calc(100vh-76px)]">
-          <div className="relative flex-1 min-h-[380px] bg-[#283142] border border-slate-800/90 rounded-xl overflow-hidden flex flex-col shadow-xl">
-            {/* Top Viewport Toolbar — Separate Clean Layer Toggles */}
-            <div className="absolute top-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 z-10 pointer-events-none">
+        {/* CENTER: VIEWPORT */}
+        <main className="lg:col-span-6 flex flex-col gap-3 max-h-[calc(100vh-76px)] min-h-0">
+          <div
+            className="relative flex-1 min-h-[440px] bg-[#1d2433] border border-slate-800/90 rounded-xl overflow-hidden shadow-xl"
+            onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={onDrop}
+          >
+            <div ref={mountRef} className="absolute inset-0 cursor-grab active:cursor-grabbing" />
+
+            {/* force labels */}
+            <div ref={labelRefs.lift} className="absolute left-0 top-0 pointer-events-none text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-950/80 border border-emerald-500/50 text-emerald-300 whitespace-nowrap" style={{ display: 'none' }}>
+              LIFT CL {dash(aero.CL)} · {aero.hasModel ? (aero.liftN / 1000).toFixed(2) : '—'} kN
+            </div>
+            <div ref={labelRefs.drag} className="absolute left-0 top-0 pointer-events-none text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-950/80 border border-amber-500/50 text-amber-300 whitespace-nowrap" style={{ display: 'none' }}>
+              DRAG ×10 · CD {dash(aero.CD, 4)} · {aero.hasModel ? (aero.dragN / 1000).toFixed(3) : '—'} kN
+            </div>
+            <div ref={labelRefs.res} className="absolute left-0 top-0 pointer-events-none text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-950/80 border border-sky-500/50 text-sky-300 whitespace-nowrap" style={{ display: 'none' }}>
+              RESULTANT {aero.hasModel ? (aero.resultantForceN / 1000).toFixed(2) : '—'} kN
+            </div>
+            <div ref={labelRefs.wind} className="absolute left-0 top-0 pointer-events-none text-[10px] font-mono text-slate-300 whitespace-nowrap" style={{ display: 'none' }}>
+              V∞ {aero.velocity.toFixed(0)} m/s →
+            </div>
+
+            {/* toolbar */}
+            <div className="absolute top-3 left-3 right-3 flex flex-wrap items-start justify-between gap-2 z-10 pointer-events-none">
               <div className="flex items-center gap-1 bg-slate-950/85 backdrop-blur-md border border-slate-700/80 rounded-lg p-1 pointer-events-auto shadow-lg">
-                {[
-                  { id: 'cp', label: 'Surface LIC + Cp' },
-                  { id: 'cf', label: 'Wall Shear (Cf)' },
-                  { id: 'mesh', label: 'Surface Mesh' },
-                  { id: 'cad', label: 'Solid CAD' }
-                ].map((mode) => (
-                  <button
-                    key={mode.id}
-                    onClick={() => setViewMode(mode.id)}
-                    className={`px-2.5 py-1 rounded text-xs font-medium transition-all cursor-pointer ${
-                      viewMode === mode.id
-                        ? 'bg-cyan-500 text-slate-950 font-bold shadow'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    {mode.label}
-                  </button>
+                {[{ id: 'cp', label: 'Pressure Cp' }, { id: 'cf', label: 'Wall Shear Cf' }, { id: 'mesh', label: 'Mesh' }, { id: 'cad', label: 'Solid' }].map((m) => (
+                  <button key={m.id} onClick={() => setViewMode(m.id)} className={`px-2.5 py-1 rounded text-xs font-medium cursor-pointer ${viewMode === m.id ? 'bg-cyan-500 text-slate-950 font-bold' : 'text-slate-300 hover:text-white'}`}>{m.label}</button>
                 ))}
               </div>
-
               <div className="flex flex-wrap items-center gap-1 bg-slate-950/85 backdrop-blur-md border border-slate-700/80 rounded-lg p-1 pointer-events-auto shadow-lg">
-                <button
-                  onClick={() => setShowStreamlines(!showStreamlines)}
-                  className={`px-2 py-1 rounded text-[11px] font-mono cursor-pointer transition-all ${
-                    showStreamlines
-                      ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-500/50 font-semibold'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  Streamlines
-                </button>
-                <button
-                  onClick={() => setShowVortices(!showVortices)}
-                  className={`px-2 py-1 rounded text-[11px] font-mono cursor-pointer transition-all ${
-                    showVortices
-                      ? 'bg-cyan-500/25 text-cyan-300 border border-cyan-500/50 font-semibold'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  Tip Vortices
-                </button>
-                <button
-                  onClick={() => setShowForceVectors(!showForceVectors)}
-                  className={`px-2 py-1 rounded text-[11px] font-mono cursor-pointer transition-all ${
-                    showForceVectors
-                      ? 'bg-amber-500/25 text-amber-300 border border-amber-500/50 font-semibold'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  Force Arrows
-                </button>
-                <button
-                  onClick={() => setShowSpanwiseLoad(!showSpanwiseLoad)}
-                  className={`px-2 py-1 rounded text-[11px] font-mono cursor-pointer transition-all ${
-                    showSpanwiseLoad
-                      ? 'bg-purple-500/25 text-purple-300 border border-purple-500/50 font-semibold'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  Spanwise Load
-                </button>
-                <button
-                  onClick={() => setShowGrid(!showGrid)}
-                  className={`px-2 py-1 rounded text-[11px] font-mono cursor-pointer transition-all ${
-                    showGrid
-                      ? 'bg-slate-700 text-white font-semibold'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  Grid
-                </button>
+                {layerBtn(showStreamlines, setShowStreamlines, 'Streamlines', 'bg-emerald-500/25 text-emerald-300 border-emerald-500/50')}
+                {layerBtn(showVortices, setShowVortices, 'Tip Vortices', 'bg-cyan-500/25 text-cyan-300 border-cyan-500/50')}
+                {layerBtn(showForces, setShowForces, 'Lift/Drag Forces', 'bg-amber-500/25 text-amber-300 border-amber-500/50')}
+                {layerBtn(showLift, setShowLift, 'Lift Distribution', 'bg-green-500/25 text-green-300 border-green-500/50')}
+                {layerBtn(showDrag, setShowDrag, 'Drag & Downwash', 'bg-rose-500/25 text-rose-300 border-rose-500/50')}
+                {layerBtn(showOil, setShowOil, 'Oil Flow', 'bg-slate-600/40 text-white border-slate-500')}
+                {layerBtn(animateFlow, setAnimateFlow, 'Animate', 'bg-slate-600/40 text-white border-slate-500')}
+                {layerBtn(showGrid, setShowGrid, 'Grid', 'bg-slate-600/40 text-white border-slate-500')}
                 <span className="text-slate-700 px-0.5">|</span>
-                <button
-                  onClick={() => setCameraPreset('iso')}
-                  className="px-1.5 py-1 rounded text-[11px] font-mono text-slate-300 hover:text-cyan-300 cursor-pointer"
-                >
-                  Iso
-                </button>
-                <button
-                  onClick={() => setCameraPreset('side')}
-                  className="px-1.5 py-1 rounded text-[11px] font-mono text-slate-300 hover:text-cyan-300 cursor-pointer"
-                >
-                  Side
-                </button>
-                <button
-                  onClick={() => setCameraPreset('top')}
-                  className="px-1.5 py-1 rounded text-[11px] font-mono text-slate-300 hover:text-cyan-300 cursor-pointer"
-                >
-                  Top
-                </button>
+                {['iso', 'side', 'front', 'top'].map((p) => (
+                  <button key={p} onClick={() => fitCamera(p)} className="px-1.5 py-1 rounded text-[11px] font-mono text-slate-300 hover:text-cyan-300 cursor-pointer capitalize">{p}</button>
+                ))}
               </div>
             </div>
 
-            {/* Three.js Canvas Mount Container */}
-            <div ref={mountRef} className="w-full flex-1 cursor-grab active:cursor-grabbing" />
-
-            {/* Bottom Viewport HUD: Jet Legend & Drag Breakdown */}
-            <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-end justify-between gap-2 pointer-events-none">
-              <div className="bg-slate-950/85 backdrop-blur-md border border-slate-700/80 rounded-lg px-3 py-2 pointer-events-auto shadow-lg">
-                <div className="text-[10px] font-mono text-slate-300 mb-1 flex justify-between gap-4">
-                  <span>
-                    {viewMode === 'cf'
-                      ? 'WALL SHEAR STRESS (CF) & STALL SEPARATION'
-                      : 'SURFACE LIC OIL-FLOW & LOCAL VELOCITY / SUCTION CONTOUR'}
-                  </span>
-                </div>
-                <div className="w-56 h-2 rounded-full bg-gradient-to-r from-blue-600 via-cyan-400 via-emerald-400 via-yellow-300 to-red-500" />
-                <div className="flex justify-between text-[10px] font-mono text-slate-400 mt-1">
-                  <span>Low (Freestream)</span>
-                  <span>M∞ {mach.toFixed(2)}</span>
-                  <span>Peak (LE Suction)</span>
+            {/* empty / loading states */}
+            {!model && !loading && (
+              <div className={`absolute inset-0 flex items-center justify-center p-6 ${dragOver ? 'bg-cyan-500/10' : ''}`}>
+                <button onClick={() => fileInputRef.current?.click()} className="pointer-events-auto max-w-sm text-center rounded-2xl border-2 border-dashed border-slate-600 hover:border-cyan-400 bg-slate-950/60 px-8 py-10 cursor-pointer transition-all">
+                  <Upload className="w-10 h-10 mx-auto text-cyan-400 mb-3" />
+                  <div className="text-sm font-bold text-white">Drop your aircraft here</div>
+                  <div className="text-xs text-slate-400 mt-1.5 leading-relaxed">STL, OBJ or PLY. The full mesh is rendered, auto-oriented into the wind, and analysed for pressure, streamlines, lift and drag.</div>
+                </button>
+              </div>
+            )}
+            {loading && (
+              <div className="absolute inset-0 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm z-20">
+                <div className="flex items-center gap-3 px-4 py-3 rounded-xl bg-slate-900 border border-cyan-500/40 text-sm text-cyan-200">
+                  <Loader className="w-4 h-4 animate-spin" /> {loading.stage}
                 </div>
               </div>
+            )}
 
-              <div className="bg-slate-950/85 backdrop-blur-md border border-slate-700/80 rounded-lg px-3 py-2 text-[11px] font-mono text-slate-300 pointer-events-auto min-w-[235px] shadow-lg">
+            {/* bottom HUD */}
+            <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-end justify-between gap-2 pointer-events-none">
+              <div className="bg-slate-950/85 backdrop-blur-md border border-slate-700/80 rounded-lg px-3 py-2 pointer-events-auto shadow-lg">
+                <div className="text-[10px] font-mono text-slate-300 mb-1">
+                  {viewMode === 'cf' ? 'SKIN FRICTION Cf (relative) · separation in blue' : viewMode === 'cp' ? 'SURFACE PRESSURE COEFFICIENT Cp' : 'SURFACE (solid / mesh view)'}
+                </div>
+                <div className="w-60 h-2 rounded-full" style={{ background: TURBO_CSS }} />
+                <div className="flex justify-between text-[10px] font-mono text-slate-400 mt-1">
+                  {viewMode === 'cp' ? (<><span>{cpMinLegend.toFixed(2)} suction</span><span>0</span><span>{cpMaxLegend.toFixed(2)} stag.</span></>) : viewMode === 'cf' ? (<><span>low</span><span>Re {aero.reynolds.toExponential(1)}</span><span>high</span></>) : (<><span>slow</span><span>V∞</span><span>fast</span></>)}
+                </div>
+                {flowStats && an && (showStreamlines || showVortices) && (
+                  <div className="mt-1.5">
+                    <div className="w-60 h-1.5 rounded-full" style={{ background: STREAM_CSS }} />
+                    <div className="flex justify-between text-[9px] font-mono text-slate-500 mt-0.5">
+                      <span>slower</span><span>streamlines |V| vs V∞ · {flowStats.lines} lines · {flowStats.ms} ms</span><span>faster</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+              <div className="bg-slate-950/85 backdrop-blur-md border border-slate-700/80 rounded-lg px-3 py-2 text-[11px] font-mono text-slate-300 pointer-events-auto min-w-[250px] shadow-lg">
                 <div className="flex items-center justify-between text-[10px] text-slate-400 mb-1">
                   <span className="text-amber-300 font-semibold">DRAG BREAKDOWN</span>
-                  <span className="text-cyan-300">X_cp: {(aero.xCpFraction * 100).toFixed(1)}% MAC</span>
+                  <span className="text-cyan-300">x_cp {aero.hasModel ? (aero.xCpFraction * 100).toFixed(1) : '—'}% MAC</span>
                 </div>
                 <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden flex border border-slate-800">
-                  <div
-                    style={{ width: `${aero.skinFrictionPct}%` }}
-                    className="bg-cyan-400"
-                    title="Skin Friction Drag"
-                  />
-                  <div
-                    style={{ width: `${aero.inducedDragPct}%` }}
-                    className="bg-amber-400"
-                    title="Lift-Induced Vortex Drag"
-                  />
-                  <div
-                    style={{ width: `${aero.waveDragPct}%` }}
-                    className="bg-rose-500"
-                    title="Compressible Shock Wave Drag"
-                  />
+                  <div style={{ width: `${aero.hasModel ? aero.skinFrictionPct : 0}%` }} className="bg-cyan-400" />
+                  <div style={{ width: `${aero.hasModel ? aero.inducedDragPct : 0}%` }} className="bg-amber-400" />
+                  <div style={{ width: `${aero.hasModel ? aero.waveDragPct : 0}%` }} className="bg-rose-500" />
                 </div>
                 <div className="flex justify-between text-[9px] mt-1 text-slate-400">
-                  <span className="text-cyan-300">Skin {aero.skinFrictionPct}%</span>
-                  <span className="text-amber-300">Vortex {aero.inducedDragPct}%</span>
-                  <span className="text-rose-400">Wave {aero.waveDragPct}%</span>
+                  <span className="text-cyan-300">Parasite {aero.hasModel ? aero.skinFrictionPct : 0}%</span>
+                  <span className="text-amber-300">Induced {aero.hasModel ? aero.inducedDragPct : 0}%</span>
+                  <span className="text-rose-400">Wave {aero.hasModel ? aero.waveDragPct : 0}%</span>
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Bottom Aerodynamic Coefficient Cards */}
+          {/* coefficient cards */}
           <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
-            <div className="bg-[#0b101e] border border-slate-800/90 rounded-xl p-2.5">
-              <div className="text-[10px] font-mono text-slate-400">LIFT COEFF (CL)</div>
-              <div className="text-lg font-mono font-bold text-cyan-400 mt-0.5">
-                {aero.CL.toFixed(3)}
+            {[
+              { k: 'LIFT CL', v: dash(aero.CL), sub: aero.hasModel ? `${(aero.liftN / 1000).toFixed(2)} kN` : 'upload a model', c: 'text-cyan-400' },
+              { k: 'DRAG CD', v: dash(aero.CD, 4), sub: aero.hasModel ? `${(aero.dragN / 1000).toFixed(3)} kN` : '—', c: 'text-amber-300' },
+              { k: 'L/D', v: dash(aero.LD, 2), sub: aero.hasModel ? `e = ${aero.oswald.toFixed(2)}` : '—', c: 'text-emerald-300' },
+              { k: 'PITCH CM', v: dash(aero.CM), sub: aero.hasModel ? `SM ${(aero.staticMargin * 100).toFixed(0)}% MAC` : '—', c: 'text-slate-200' },
+              { k: 'INDUCED CDi', v: dash(aero.cdInduced, 4), sub: aero.hasModel ? `CD0 ${aero.cdParasitic.toFixed(4)}` : '—', c: 'text-cyan-300' },
+              { k: 'WAVE CDw', v: dash(aero.cdWave, 4), sub: aero.hasModel ? (mach > aero.geom.critMach ? 'shock active' : `Mcrit ${aero.geom.critMach.toFixed(2)}`) : '—', c: 'text-rose-400' }
+            ].map((card) => (
+              <div key={card.k} className="bg-[#0b101e] border border-slate-800/90 rounded-xl p-2.5">
+                <div className="text-[10px] font-mono text-slate-400">{card.k}</div>
+                <div className={`text-lg font-mono font-bold mt-0.5 ${card.c}`}>{card.v}</div>
+                <div className="text-[10px] font-mono text-slate-500">{card.sub}</div>
               </div>
-              <div className="text-[10px] font-mono text-emerald-400">
-                {(aero.liftN / 1000).toFixed(1)} kN
-              </div>
-            </div>
-
-            <div className="bg-[#0b101e] border border-slate-800/90 rounded-xl p-2.5">
-              <div className="text-[10px] font-mono text-slate-400">DRAG COEFF (CD)</div>
-              <div className="text-lg font-mono font-bold text-amber-300 mt-0.5">
-                {aero.CD.toFixed(4)}
-              </div>
-              <div className="text-[10px] font-mono text-amber-400/90">
-                {(aero.dragN / 1000).toFixed(2)} kN
-              </div>
-            </div>
-
-            <div className="bg-[#0b101e] border border-emerald-500/30 rounded-xl p-2.5">
-              <div className="text-[10px] font-mono text-emerald-400">EFFICIENCY (L/D)</div>
-              <div className="text-lg font-mono font-bold text-emerald-300 mt-0.5">
-                {aero.LD.toFixed(2)}
-              </div>
-              <div className="text-[10px] text-slate-400">Aero Finesse</div>
-            </div>
-
-            <div className="bg-[#0b101e] border border-slate-800/90 rounded-xl p-2.5">
-              <div className="text-[10px] font-mono text-slate-400">PITCHING (CM)</div>
-              <div className="text-lg font-mono font-bold text-slate-200 mt-0.5">
-                {aero.CM.toFixed(3)}
-              </div>
-              <div className="text-[10px] text-slate-400">c/4 Moment</div>
-            </div>
-
-            <div className="bg-[#0b101e] border border-slate-800/90 rounded-xl p-2.5">
-              <div className="text-[10px] font-mono text-slate-400">INDUCED CDi</div>
-              <div className="text-lg font-mono font-bold text-cyan-300 mt-0.5">
-                {aero.cdInduced.toFixed(4)}
-              </div>
-              <div className="text-[10px] text-slate-400">Vortex Drag</div>
-            </div>
-
-            <div className="bg-[#0b101e] border border-slate-800/90 rounded-xl p-2.5">
-              <div className="text-[10px] font-mono text-slate-400">WAVE DRAG CDw</div>
-              <div className="text-lg font-mono font-bold text-rose-400 mt-0.5">
-                {aero.cdWave.toFixed(4)}
-              </div>
-              <div className="text-[10px] text-slate-400">
-                {mach > aero.geom.critMach ? 'Shock Active' : 'Subcritical'}
-              </div>
-            </div>
+            ))}
           </div>
         </main>
 
-        {/* RIGHT PANEL: MCP AGENT, CONVERGENCE CHARTS & PYFLUENT CODE (4 COLS) */}
-        <section className="lg:col-span-4 bg-[#0b101e] border border-slate-800/90 rounded-xl flex flex-col overflow-hidden max-h-[calc(100vh-76px)]">
+        {/* RIGHT PANEL */}
+        <section className="lg:col-span-3 bg-[#0b101e] border border-slate-800/90 rounded-xl flex flex-col overflow-hidden max-h-[calc(100vh-76px)] min-h-[500px]">
           <div className="grid grid-cols-3 border-b border-slate-800 bg-slate-950/60 p-1 gap-1">
-            <button
-              onClick={() => setRightTab('mcp')}
-              className={`flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-semibold cursor-pointer transition-all ${
-                rightTab === 'mcp'
-                  ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/40'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <Sparkles className="w-3.5 h-3.5" /> MCP Agent & RPC
-            </button>
-            <button
-              onClick={() => setRightTab('charts')}
-              className={`flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-semibold cursor-pointer transition-all ${
-                rightTab === 'charts'
-                  ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/40'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <Activity className="w-3.5 h-3.5" /> Residuals & Polars
-            </button>
-            <button
-              onClick={() => setRightTab('code')}
-              className={`flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-semibold cursor-pointer transition-all ${
-                rightTab === 'code'
-                  ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/40'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <FileCode className="w-3.5 h-3.5" /> PyFluent MCP Code
-            </button>
+            {[{ id: 'charts', icon: Activity, label: 'Loads & Polars' }, { id: 'mcp', icon: Sparkles, label: 'MCP Agent' }, { id: 'code', icon: FileCode, label: 'PyFluent' }].map((tb) => (
+              <button key={tb.id} onClick={() => setRightTab(tb.id)} className={`flex items-center justify-center gap-1.5 py-2 rounded-lg text-[11px] font-semibold cursor-pointer ${rightTab === tb.id ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/40' : 'text-slate-400 hover:text-slate-200'}`}>
+                <tb.icon className="w-3.5 h-3.5" /> {tb.label}
+              </button>
+            ))}
           </div>
+
+          {rightTab === 'charts' && (
+            <div className="flex-1 overflow-y-auto p-3 space-y-3">
+              {!aero.hasModel && <div className="text-xs text-slate-400 p-3 border border-dashed border-slate-700 rounded-lg">Upload a model to compute lift curves, drag polars and load distributions.</div>}
+              {aero.hasModel && (<>
+                <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5"><Gauge className="w-3.5 h-3.5 text-cyan-400" /> Lift curve & L/D vs α</span>
+                    <span className="text-[10px] font-mono text-rose-300">stall ≈ {aero.aStallDeg.toFixed(1)}°</span>
+                  </div>
+                  <div className="h-44 w-full">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={polarData} margin={{ left: -18, right: -10, top: 4 }}>
+                        <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                        <XAxis dataKey="aoa" stroke="#64748b" fontSize={10} />
+                        <YAxis yAxisId="cl" stroke="#22d3ee" fontSize={10} />
+                        <YAxis yAxisId="ld" orientation="right" stroke="#10b981" fontSize={10} />
+                        <Tooltip contentStyle={tooltipStyle} />
+                        <Legend wrapperStyle={{ fontSize: 10 }} />
+                        <ReferenceLine yAxisId="cl" x={Math.round(aoa)} stroke="#f59e0b" strokeDasharray="4 4" />
+                        <Line yAxisId="cl" type="monotone" dataKey="CL" stroke="#22d3ee" dot={false} strokeWidth={2} />
+                        <Line yAxisId="ld" type="monotone" dataKey="LD" name="L/D" stroke="#10b981" dot={false} strokeWidth={1.8} />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+
+                <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5"><Activity className="w-3.5 h-3.5 text-amber-400" /> Drag polar CL vs CD</span>
+                    <span className="text-[10px] font-mono text-amber-300">max L/D {Math.max(...polarData.map((p) => p.LD)).toFixed(1)}</span>
+                  </div>
+                  <div className="h-40 w-full">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={polarData} margin={{ left: -18, right: 6, top: 4 }}>
+                        <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                        <XAxis dataKey="CD" type="number" domain={[0, 'auto']} stroke="#64748b" fontSize={10} tickFormatter={(v) => v.toFixed(2)} />
+                        <YAxis dataKey="CL" stroke="#64748b" fontSize={10} />
+                        <Tooltip contentStyle={tooltipStyle} />
+                        <ReferenceLine y={+aero.CL.toFixed(3)} stroke="#f59e0b" strokeDasharray="4 4" />
+                        <Line type="monotone" dataKey="CL" stroke="#fbbf24" dot={false} strokeWidth={2} />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+
+                <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5"><Wind className="w-3.5 h-3.5 text-emerald-400" /> Spanwise lift c·cl/c̄ & drag</span>
+                    <span className="text-[10px] font-mono text-cyan-400">e = {aero.oswald.toFixed(2)}</span>
+                  </div>
+                  <div className="h-40 w-full">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={spanwiseData} margin={{ left: -18, right: 6, top: 4 }}>
+                        <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                        <XAxis dataKey="eta" type="number" domain={[-1, 1]} stroke="#64748b" fontSize={10} />
+                        <YAxis stroke="#64748b" fontSize={10} />
+                        <Tooltip contentStyle={tooltipStyle} />
+                        <Legend wrapperStyle={{ fontSize: 10 }} />
+                        <Line type="monotone" dataKey="LocalCL" name="Your model" stroke="#22d3ee" dot={false} strokeWidth={2.2} />
+                        <Line type="monotone" dataKey="EllipticalCL" name="Elliptic" stroke="#10b981" strokeDasharray="4 4" dot={false} strokeWidth={1.5} />
+                        <Line type="monotone" dataKey="LocalCD" name="10× induced cd·c" stroke="#f43f5e" dot={false} strokeWidth={1.6} />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+
+                <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5"><Layers className="w-3.5 h-3.5 text-purple-400" /> Chordwise loading ΔCp(x/c)</span>
+                    <span className="text-[10px] font-mono text-purple-300">η = 0.2 / 0.55 / 0.88</span>
+                  </div>
+                  <div className="h-40 w-full">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={chordwiseData} margin={{ left: -18, right: 6, top: 4 }}>
+                        <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                        <XAxis dataKey="xc" type="number" domain={[0, 1]} stroke="#64748b" fontSize={10} />
+                        <YAxis stroke="#64748b" fontSize={10} />
+                        <Tooltip contentStyle={tooltipStyle} />
+                        <Legend wrapperStyle={{ fontSize: 10 }} />
+                        <Line type="monotone" dataKey="Root" stroke="#c084fc" dot={false} strokeWidth={2} />
+                        <Line type="monotone" dataKey="Mid" stroke="#38bdf8" dot={false} strokeWidth={2} />
+                        <Line type="monotone" dataKey="Tip" stroke="#f59e0b" dot={false} strokeWidth={2} />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+
+                <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5"><Terminal className="w-3.5 h-3.5 text-slate-400" /> Fluent residual preview</span>
+                    <span className="text-[10px] font-mono text-slate-500">synthetic</span>
+                  </div>
+                  <div className="h-32 w-full">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={residualHistory} margin={{ left: -18, right: 6, top: 4 }}>
+                        <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                        <XAxis dataKey="iter" stroke="#64748b" fontSize={10} />
+                        <YAxis domain={[-6.5, 0]} stroke="#64748b" fontSize={10} />
+                        <ReferenceLine y={-4} stroke="#10b981" strokeDasharray="4 4" />
+                        <Line type="monotone" dataKey="Continuity" stroke="#22d3ee" dot={false} strokeWidth={1.5} isAnimationActive={false} />
+                        <Line type="monotone" dataKey="X-Velocity" stroke="#10b981" dot={false} strokeWidth={1.5} isAnimationActive={false} />
+                        <Line type="monotone" dataKey="Energy" stroke="#f59e0b" dot={false} strokeWidth={1.5} isAnimationActive={false} />
+                        <Line type="monotone" dataKey="k-omega" stroke="#a855f7" dot={false} strokeWidth={1.5} isAnimationActive={false} />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+              </>)}
+            </div>
+          )}
 
           {rightTab === 'mcp' && (
             <div className="flex-1 flex flex-col overflow-hidden p-3 gap-3">
               <div className="space-y-1.5">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                  Quick Natural Language MCP Prompts
-                </div>
+                <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">Quick prompts</div>
                 <div className="flex flex-wrap gap-1.5">
-                  {[
-                    'Run transonic cruise at Mach 0.84, 11,000m, AoA 3.5 deg',
-                    'Analyze high-alpha stall on transport wing at 15 deg AoA',
-                    'Supersonic delta jet dash at Mach 1.8, 14,000m with Spalart-Allmaras',
-                    'Blended wing body UAV loiter at Mach 0.25, 3,000m, AoA 2.5 deg'
-                  ].map((sample, i) => (
-                    <button
-                      key={i}
-                      onClick={() => handleSendPrompt(sample)}
-                      className="text-[11px] bg-slate-900 hover:bg-slate-800 text-cyan-300 border border-slate-800 hover:border-cyan-500/40 rounded-full px-2.5 py-1 transition-all cursor-pointer truncate max-w-full"
-                    >
-                      "{sample}"
-                    </button>
+                  {['Cruise at Mach 0.78, 11 km, AoA 2.5 deg', 'Find the stall: alpha 16 at 1,000 m', 'Takeoff at Mach 0.2, sea level, AoA 8 deg', 'Crosswind check: sideslip 6, Mach 0.3'].map((s) => (
+                    <button key={s} onClick={() => handleSendPrompt(s)} className="text-[11px] bg-slate-900 hover:bg-slate-800 text-cyan-300 border border-slate-800 hover:border-cyan-500/40 rounded-full px-2.5 py-1 cursor-pointer truncate max-w-full">"{s}"</button>
                   ))}
                 </div>
               </div>
-
               <div className="flex-1 overflow-y-auto space-y-2.5 pr-1 bg-slate-950/60 border border-slate-800/80 rounded-lg p-3">
                 {agentMessages.map((msg, idx) => (
-                  <div
-                    key={idx}
-                    className={`p-2.5 rounded-lg text-xs leading-relaxed ${
-                      msg.role === 'user'
-                        ? 'bg-cyan-500/15 border border-cyan-500/30 text-cyan-100 ml-6'
-                        : 'bg-slate-900/90 border border-slate-800 text-slate-200 mr-4'
-                    }`}
-                  >
+                  <div key={idx} className={`p-2.5 rounded-lg text-xs leading-relaxed ${msg.role === 'user' ? 'bg-cyan-500/15 border border-cyan-500/30 text-cyan-100 ml-6' : 'bg-slate-900/90 border border-slate-800 text-slate-200 mr-4'}`}>
                     <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 mb-1">
-                      <span className="font-bold uppercase text-cyan-400">
-                        {msg.role === 'user' ? 'Engineer' : 'AeroFlow MCP Agent'}
-                      </span>
+                      <span className="font-bold uppercase text-cyan-400">{msg.role === 'user' ? 'Engineer' : 'AeroFlow Agent'}</span>
                       <span>{msg.time}</span>
                     </div>
                     <div>{msg.text}</div>
                   </div>
                 ))}
               </div>
-
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleSendPrompt();
-                }}
-                className="flex gap-2"
-              >
-                <input
-                  type="text"
-                  value={chatInput}
-                  onChange={(e) => setChatInput(e.target.value)}
-                  placeholder="Instruct MCP Agent (e.g. 'Set Mach 0.85 at 11km with 4° AoA')..."
-                  className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-cyan-400 outline-none"
-                />
-                <button
-                  type="submit"
-                  className="px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  Send
-                </button>
+              <form onSubmit={(e) => { e.preventDefault(); handleSendPrompt(); }} className="flex gap-2">
+                <input type="text" value={chatInput} onChange={(e) => setChatInput(e.target.value)} placeholder="e.g. 'Mach 0.85 at 11 km, AoA 4'" className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-cyan-400 outline-none" />
+                <button type="submit" className="px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer"><Send className="w-3.5 h-3.5" /> Send</button>
               </form>
-
-              <div className="h-44 bg-[#070a12] border border-slate-800 rounded-lg p-2.5 flex flex-col overflow-hidden">
+              <div className="h-40 bg-[#070a12] border border-slate-800 rounded-lg p-2.5 flex flex-col overflow-hidden">
                 <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 pb-1.5 border-b border-slate-800/80">
-                  <span className="flex items-center gap-1.5 text-cyan-400">
-                    <Terminal className="w-3 h-3" /> MCP JSON-RPC 2.0 TOOL CALL INSPECTOR
-                  </span>
+                  <span className="flex items-center gap-1.5 text-cyan-400"><Terminal className="w-3 h-3" /> MCP JSON-RPC 2.0 TOOL CALLS</span>
                   <span className="text-emerald-400">ansys-fluent-mcp</span>
                 </div>
                 <div className="flex-1 overflow-y-auto font-mono text-[11px] text-slate-300 pt-1.5 space-y-2">
-                  {rpcHistory.map((item, index) => (
-                    <div key={index} className="border-l-2 border-cyan-500/60 pl-2">
-                      <div className="text-[10px] text-cyan-400">
-                        [{item.timestamp}] → {item.method}
-                      </div>
-                      <pre className="text-[10px] text-slate-400 overflow-x-auto">
-                        {JSON.stringify(item.params, null, 2)}
-                      </pre>
+                  {rpcHistory.map((item, i) => (
+                    <div key={i} className="border-l-2 border-cyan-500/60 pl-2">
+                      <div className="text-[10px] text-cyan-400">[{item.timestamp}] → {item.method}</div>
+                      <pre className="text-[10px] text-slate-400 overflow-x-auto">{JSON.stringify(item.params, null, 2)}</pre>
                     </div>
                   ))}
-                </div>
-              </div>
-            </div>
-          )}
-
-          {rightTab === 'charts' && (
-            <div className="flex-1 overflow-y-auto p-3 space-y-3">
-              <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
-                    <Activity className="w-3.5 h-3.5 text-cyan-400" /> Scaled Residual Convergence (Log₁₀)
-                  </span>
-                  <span className="text-[10px] font-mono text-emerald-400">10⁻⁴ Target</span>
-                </div>
-                <div className="h-40 w-full">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <LineChart data={residualHistory}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                      <XAxis dataKey="iter" stroke="#64748b" fontSize={10} />
-                      <YAxis domain={[-6.5, 0]} stroke="#64748b" fontSize={10} />
-                      <Tooltip
-                        contentStyle={{
-                          backgroundColor: '#090d18',
-                          borderColor: '#1e293b',
-                          fontSize: '11px'
-                        }}
-                      />
-                      <ReferenceLine y={-4} stroke="#10b981" strokeDasharray="4 4" />
-                      <Line type="monotone" dataKey="Continuity" stroke="#22d3ee" dot={false} strokeWidth={1.8} />
-                      <Line type="monotone" dataKey="X-Velocity" stroke="#10b981" dot={false} strokeWidth={1.8} />
-                      <Line type="monotone" dataKey="Energy" stroke="#f59e0b" dot={false} strokeWidth={1.8} />
-                      <Line type="monotone" dataKey="k-omega" stroke="#a855f7" dot={false} strokeWidth={1.8} />
-                    </LineChart>
-                  </ResponsiveContainer>
-                </div>
-              </div>
-
-              <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
-                    <Gauge className="w-3.5 h-3.5 text-emerald-400" /> Spanwise Lift cl(y) & Induced Drag cd(y)
-                  </span>
-                  <span className="text-[10px] font-mono text-cyan-400">Schrenk vs. Elliptical</span>
-                </div>
-                <div className="h-40 w-full">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <LineChart data={spanwiseData}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                      <XAxis dataKey="eta" stroke="#64748b" fontSize={10} />
-                      <YAxis stroke="#64748b" fontSize={10} />
-                      <Tooltip
-                        contentStyle={{
-                          backgroundColor: '#090d18',
-                          borderColor: '#1e293b',
-                          fontSize: '11px'
-                        }}
-                      />
-                      <Line type="monotone" dataKey="LocalCL" name="Actual cl(y)" stroke="#22d3ee" dot={false} strokeWidth={2.2} />
-                      <Line type="monotone" dataKey="EllipticalCL" name="Ideal Elliptical" stroke="#10b981" strokeDasharray="4 4" dot={false} strokeWidth={1.6} />
-                      <Line type="monotone" dataKey="LocalCD" name="10x Local cd(y)" stroke="#f43f5e" dot={false} strokeWidth={1.8} />
-                    </LineChart>
-                  </ResponsiveContainer>
-                </div>
-              </div>
-
-              <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
-                    <Wind className="w-3.5 h-3.5 text-amber-400" /> Chordwise Suction -Cp(x/c) Distribution
-                  </span>
-                  <span className="text-[10px] font-mono text-amber-300">
-                    X_cp = {(aero.xCpFraction * 100).toFixed(1)}% MAC
-                  </span>
-                </div>
-                <div className="h-40 w-full">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <LineChart data={chordwiseCpData}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                      <XAxis dataKey="xc" stroke="#64748b" fontSize={10} />
-                      <YAxis stroke="#64748b" fontSize={10} />
-                      <Tooltip
-                        contentStyle={{
-                          backgroundColor: '#090d18',
-                          borderColor: '#1e293b',
-                          fontSize: '11px'
-                        }}
-                      />
-                      <ReferenceLine x={Number(aero.xCpFraction.toFixed(2))} stroke="#f59e0b" strokeDasharray="3 3" />
-                      <Line type="monotone" dataKey="UpperSuction" name="Upper Surface (-Cp)" stroke="#38bdf8" dot={false} strokeWidth={2.2} />
-                      <Line type="monotone" dataKey="LowerSurface" name="Lower Surface (-Cp)" stroke="#fbbf24" dot={false} strokeWidth={2} />
-                    </LineChart>
-                  </ResponsiveContainer>
                 </div>
               </div>
             </div>
@@ -3676,126 +3260,52 @@ export default function App() {
             <div className="flex-1 flex flex-col overflow-hidden p-3 gap-2">
               <div className="flex items-center justify-between">
                 <div>
-                  <div className="text-xs font-bold text-slate-200">
-                    aero_mcp_server.py (FastMCP + PyFluent)
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    Ready to run locally with Ansys Fluent 2024/2025
-                  </div>
+                  <div className="text-xs font-bold text-slate-200">aero_mcp_server.py</div>
+                  <div className="text-[11px] text-slate-400">Directions already mapped to your CAD axes</div>
                 </div>
-                <button
-                  onClick={copyPythonToClipboard}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 text-xs font-mono cursor-pointer"
-                >
-                  {copiedCode ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-emerald-400" /> Copied!
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" /> Copy .py
-                    </>
-                  )}
+                <button onClick={copyPythonToClipboard} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 text-xs font-mono cursor-pointer">
+                  {copiedCode ? (<><Check className="w-3.5 h-3.5 text-emerald-400" /> Copied</>) : (<><Copy className="w-3.5 h-3.5" /> Copy .py</>)}
                 </button>
               </div>
-
-              <pre className="flex-1 overflow-auto bg-[#060810] border border-slate-800 rounded-xl p-3 text-[11px] font-mono text-cyan-100/90 leading-relaxed">
-                {pyFluentScript}
-              </pre>
+              <pre className="flex-1 overflow-auto bg-[#060810] border border-slate-800 rounded-xl p-3 text-[11px] font-mono text-cyan-100/90 leading-relaxed">{pyFluentScript}</pre>
             </div>
           )}
         </section>
       </div>
 
-      {/* PDF ENGINEERING REPORT MODAL */}
+      {/* REPORT MODAL */}
       {reportModalOpen && reportSnapshots && (
         <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-[#0b101e] border border-slate-700 rounded-2xl max-w-5xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
             <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between bg-slate-950/80">
               <div>
-                <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                  <FileText className="w-4 h-4 text-cyan-400" />
-                  Aerodynamic CFD Engineering Report Preview (2-Page PDF)
-                </h2>
-                <p className="text-xs text-slate-400 font-mono">
-                  {aero.geom.name} ({cadFileName}) · Mach {mach.toFixed(2)} · AoA {aoa.toFixed(1)}° · L/D = {aero.LD.toFixed(2)}
-                </p>
+                <h2 className="text-sm font-bold text-white flex items-center gap-2"><FileText className="w-4 h-4 text-cyan-400" /> Report Preview (2-page PDF)</h2>
+                <p className="text-xs text-slate-400 font-mono">{cadFileName} · Mach {mach.toFixed(2)} · α {aoa.toFixed(1)}° · L/D {dash(aero.LD, 2)}</p>
               </div>
               <div className="flex items-center gap-2">
-                <button
-                  onClick={downloadFullPDFReport}
-                  disabled={isGeneratingPdf}
-                  className="flex items-center gap-2 px-4 py-2 rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-slate-950 font-bold text-xs shadow-lg cursor-pointer"
-                >
-                  <Download className="w-4 h-4" />
-                  {isGeneratingPdf ? 'Compiling PDF Binary...' : 'Download .PDF File Now'}
+                <button onClick={downloadFullPDFReport} disabled={isGeneratingPdf} className="flex items-center gap-2 px-4 py-2 rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 font-bold text-xs cursor-pointer">
+                  <Download className="w-4 h-4" /> {isGeneratingPdf ? 'Compiling…' : 'Download PDF'}
                 </button>
-                <button
-                  onClick={() => setReportModalOpen(false)}
-                  className="p-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-white border border-slate-800 cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
+                <button onClick={() => setReportModalOpen(false)} className="p-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-white border border-slate-800 cursor-pointer"><X className="w-4 h-4" /></button>
               </div>
             </div>
-
             <div className="p-5 overflow-y-auto space-y-5 text-xs">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
-                  <div className="text-[10px] font-mono text-slate-400">LIFT COEFF (CL)</div>
-                  <div className="text-xl font-mono font-bold text-cyan-400 mt-0.5">{aero.CL.toFixed(4)}</div>
-                  <div className="text-[11px] font-mono text-slate-400">Lift: {(aero.liftN / 1000).toFixed(2)} kN</div>
-                </div>
-                <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
-                  <div className="text-[10px] font-mono text-slate-400">DRAG COEFF (CD)</div>
-                  <div className="text-xl font-mono font-bold text-amber-300 mt-0.5">{aero.CD.toFixed(5)}</div>
-                  <div className="text-[11px] font-mono text-slate-400">Drag: {(aero.dragN / 1000).toFixed(2)} kN</div>
-                </div>
-                <div className="bg-slate-950 border border-emerald-500/30 rounded-xl p-3">
-                  <div className="text-[10px] font-mono text-emerald-400">AERO EFFICIENCY (L/D)</div>
-                  <div className="text-xl font-mono font-bold text-emerald-300 mt-0.5">{aero.LD.toFixed(2)}</div>
-                  <div className="text-[11px] font-mono text-slate-400">{aero.regimeLabel}</div>
-                </div>
-                <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
-                  <div className="text-[10px] font-mono text-slate-400">REYNOLDS NUMBER</div>
-                  <div className="text-xl font-mono font-bold text-purple-300 mt-0.5">{aero.reynolds.toExponential(2)}</div>
-                  <div className="text-[11px] font-mono text-slate-400">Δy₁ = {aero.firstLayerHeightUm.toFixed(2)} μm</div>
-                </div>
-              </div>
-
-              <div>
-                <h3 className="text-xs font-bold uppercase tracking-wider text-cyan-400 mb-2">
-                  Captured 3D Wind Tunnel Views (Embedded in Page 1 of PDF)
-                </h3>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {[
-                    { src: reportSnapshots.isoSnap, label: '1. Isometric 3D Surface LIC + Cp & Streamlines' },
-                    { src: reportSnapshots.sideSnap, label: `2. Side Elevation View (AoA = ${aoa}°)` },
-                    { src: reportSnapshots.topSnap, label: '3. Top Planform Suction Distribution' },
-                    { src: reportSnapshots.meshSnap, label: `4. Poly-Hexcore Mesh Wireframe (~${(aero.totalCells / 1e6).toFixed(2)}M Cells)` }
-                  ].map((snap, i) => (
-                    <div key={i} className="bg-slate-950 border border-slate-800 rounded-xl overflow-hidden">
-                      <img src={snap.src} alt={snap.label} className="w-full h-48 object-cover" />
-                      <div className="px-3 py-2 text-[11px] font-mono text-slate-300 border-t border-slate-800">
-                        {snap.label}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <h3 className="text-xs font-bold uppercase tracking-wider text-cyan-400 mb-2">
-                  Convergence Telemetry & Polar Plots (Embedded in Page 2 of PDF)
-                </h3>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div className="bg-slate-950 border border-slate-800 rounded-xl overflow-hidden p-2">
-                    <img src={reportSnapshots.resChartUrl} alt="Residuals" className="w-full h-auto rounded" />
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {[
+                  { src: reportSnapshots.isoSnap, label: 'Isometric' },
+                  { src: reportSnapshots.sideSnap, label: `Side (α = ${aoa}°)` },
+                  { src: reportSnapshots.topSnap, label: 'Top planform' },
+                  { src: reportSnapshots.meshSnap, label: 'Front' }
+                ].map((s) => (
+                  <div key={s.label} className="bg-slate-950 border border-slate-800 rounded-xl overflow-hidden">
+                    <img src={s.src} alt={s.label} className="w-full h-48 object-contain bg-[#1d2433]" />
+                    <div className="px-3 py-2 text-[11px] font-mono text-slate-300 border-t border-slate-800">{s.label}</div>
                   </div>
-                  <div className="bg-slate-950 border border-slate-800 rounded-xl overflow-hidden p-2">
-                    <img src={reportSnapshots.polarChartUrl} alt="Polar" className="w-full h-auto rounded" />
-                  </div>
-                </div>
+                ))}
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <img src={reportSnapshots.polarChartUrl} alt="Polar" className="w-full rounded border border-slate-800" />
+                <img src={reportSnapshots.resChartUrl} alt="Residuals" className="w-full rounded border border-slate-800" />
               </div>
             </div>
           </div>
