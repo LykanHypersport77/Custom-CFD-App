@@ -508,7 +508,19 @@ function buildVoxelSDF(pos, bbox, targetRes = 150) {
   for (let i = 0; i < N; i++) {
     sdf[i] = solid[i] ? -(Math.sqrt(dIn[i]) - 0.5) * h : (Math.sqrt(dOut[i]) - 0.5) * h;
   }
-  return { nx, ny, nz, h, origin, sdf, solid, wetArea, volume: solidCount * h * h * h };
+  const g = { nx, ny, nz, h, origin, sdf };
+  // Wetted area = outer skin only: skip internal parts and faces buried inside overlapping CAD bodies
+  let skinArea = 0;
+  for (let t = 0; t < nT; t++) {
+    const o = t * 9;
+    const cx = (pos[o] + pos[o + 3] + pos[o + 6]) / 3, cy = (pos[o + 1] + pos[o + 4] + pos[o + 7]) / 3, cz = (pos[o + 2] + pos[o + 5] + pos[o + 8]) / 3;
+    if (sampleSDF(g, cx, cy, cz) > -0.9 * h) {
+      const ux = pos[o + 3] - pos[o], uy = pos[o + 4] - pos[o + 1], uz = pos[o + 5] - pos[o + 2];
+      const vx = pos[o + 6] - pos[o], vy = pos[o + 7] - pos[o + 1], vz = pos[o + 8] - pos[o + 2];
+      skinArea += 0.5 * Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+    }
+  }
+  return { nx, ny, nz, h, origin, sdf, solid, wetArea: skinArea, rawArea: wetArea, volume: solidCount * h * h * h };
 }
 
 function sampleSDF(g, x, y, z) {
@@ -626,6 +638,15 @@ function analyzeGeometry(pos, onStage) {
     if (colOcc[c]) projCells++;
   }
   const projArea = projCells * h * h;
+  // Side-projected (lateral) area and its centroid — used for the directional-stability heuristic
+  let sideCells = 0, sideX = 0;
+  for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+    for (let iz = 0; iz < nz; iz++) {
+      if (solid[ix + nx * (iy + ny * iz)]) { sideCells++; sideX += origin[0] + (ix + 0.5) * h; break; }
+    }
+  }
+  const sideArea = sideCells * h * h;
+  const xSideCentroid = sideCells ? sideX / sideCells : 0.5 * (bbox.min[0] + bbox.max[0]);
 
   // Spanwise stations
   onStage && onStage('Extracting planform, sweep and thickness…');
@@ -732,10 +753,20 @@ function analyzeGeometry(pos, onStage) {
     st.runs.forEach((run, ri) => {
       const np = Math.max(2, Math.min(6, Math.round(run.c / dxTarget)));
       const dx = run.c / np;
+      // A run far thicker than the wing (winglet / fin seen from above) has no meaningful mean line:
+      // treat it as a flat lifting strip at the wing's own level instead of a hugely cambered one.
+      const finLike = run.tc > Math.max(0.28, 2.5 * tcAvg) && Math.abs(st.zc - zMid) > 0.6 * halfB;
       for (let p = 0; p < np; p++) {
         const xl = run.xs + p * dx, xr = xl + dx;
-        const slope = Math.max(-0.35, Math.min(0.35, (ycAt(st, xr, run) - ycAt(st, xl, run)) / dx));
-        const y = ycAt(st, xl + 0.5 * dx, run);
+        let slope = Math.max(-0.35, Math.min(0.35, (ycAt(st, xr, run) - ycAt(st, xl, run)) / dx));
+        let y = ycAt(st, xl + 0.5 * dx, run);
+        if (finLike) {
+          const f = (xl + 0.5 * dx - origin[0]) / h - 0.5;
+          const ix = Math.max(0, Math.min(nx - 1, Math.round(f)));
+          const bot = st.yc[ix] - 0.5 * st.th[ix];
+          slope = 0;
+          y = bot + 0.5 * Math.min(st.th[ix], tcAvg * run.c);
+        }
         panels.push({ st: st.k, run: ri, xl, xr, dx, xb: xl + 0.25 * dx, xc: xl + 0.75 * dx, y, z0: st.z0, z1: st.z1, zc: st.zc, slope });
       }
     });
@@ -788,7 +819,7 @@ function analyzeGeometry(pos, onStage) {
   onStage && onStage(`Analysis complete (${n} vortex panels)`);
   return {
     bbox, grid, stations, runData, panels, GamA, GamC, GsA, GsC, zEdges, Ns, dz,
-    projArea, wetArea: grid.wetArea, volume: grid.volume,
+    projArea, wetArea: grid.wetArea, volume: grid.volume, sideArea, xSideCentroid,
     ref: { S: Sref, c: cMAC, b: 2 * halfB, AR, tanSweep, sweepDeg: (Math.atan(tanSweep) * 180) / Math.PI, tc: tcAvg, taper: lambda, xRef, xNP, xLEmac, zMid },
     CLa, CLc, length: Lx, height: bbox.size[1], nPanels: n, ms: Date.now() - t0
   };
@@ -1025,6 +1056,155 @@ function computeFlightAero(p) {
     stationG: Gsc, stationW: cur.lin.w, xCpBody: cur.lin.xCp,
     polar, span, ARref,
     geom: { name: 'Uploaded model', critMach: 0.87 / cosL - tc / (cosL * cosL) - 0.1077 }
+  };
+}
+
+
+// ---------------------------------------------------------------------------
+// 1I. ENVELOPE AUDIT — five deterministic screening tests on the fast model
+//     (preliminary design screening, not certification)
+// ---------------------------------------------------------------------------
+const AUDIT_CRITERIA = {
+  minLD: 10,                 // 1. max L/D must reach this
+  minStallSpeedRatio: 1.2,   // 2. V_op / V_stall (FAR-style 1.2 Vs margin)
+  minStallAlphaMargin: 4,    // 2. α_stall − α_op [deg]
+  waveDragCounts: 0.002,     // 3. M_dd defined where wave drag reaches 20 counts
+  crosswindBeta: 8,          // 4. sideslip angle [deg]
+  minLiftRetention: 0.95,    // 4. CL(β) / CL(0)
+  minSideCentroidAft: 0.03,  // 4. lateral-area centroid aft of CG, fraction of length
+  minStaticMargin: 0.05,     // 5. (x_np − x_cg) / MAC
+  maxStaticMargin: 0.30      // 5. above this: flagged as sluggish (still passes)
+};
+
+function runEnvelopeAudit(an, base, cgPctMac = 25, crit = AUDIT_CRITERIA) {
+  const run = (o) => computeFlightAero({ ...base, ...o });
+  const op = run({});
+  const mpu = base.metersPerUnit;
+  const results = [];
+  const fmt = (v, d = 2) => (Number.isFinite(v) ? v.toFixed(d) : 'n/a');
+
+  // α sweep shared by tests 1, 2 and 5
+  const sweep = [];
+  for (let i = 0; i <= 112; i++) {
+    const a = -4 + i * 0.25;
+    const r = run({ aoa: a });
+    sweep.push({ a, CL: r.CL, CD: r.CD, LD: r.LD, CM: r.CM, end: r.CL > 0 ? Math.pow(r.CL, 1.5) / r.CD : 0 });
+  }
+  const opCL = op.CL;
+  const speedFor = (cl) => (opCL > 0 && cl > 0 ? op.velocity * Math.sqrt(opCL / cl) : NaN); // same weight as current lift
+
+  // 1. Max-efficiency loiter sweep
+  const best = sweep.reduce((p, q) => (q.LD > p.LD ? q : p));
+  const endur = sweep.reduce((p, q) => (q.end > p.end ? q : p));
+  results.push({
+    id: 'loiter', title: 'Max-efficiency loiter sweep',
+    pass: best.LD >= crit.minLD,
+    value: `(L/D)max ${fmt(best.LD, 1)} at α ${fmt(best.a, 2)}°`,
+    criterion: `(L/D)max ≥ ${crit.minLD}`,
+    details: [
+      `CL at best L/D: ${fmt(best.CL, 3)}, CD ${fmt(best.CD, 4)}`,
+      Number.isFinite(speedFor(best.CL)) ? `Best-range speed ≈ ${fmt(speedFor(best.CL), 1)} m/s (at the current lift as weight)` : 'Speed not computed (current lift ≤ 0)',
+      `Best endurance (max CL^1.5/CD) at α ${fmt(endur.a, 2)}°, CL ${fmt(endur.CL, 3)}`
+    ],
+    data: { best, endur }
+  });
+
+  // 2. Stall & high-alpha departure
+  const preStall = sweep.filter((p) => p.a >= 0);
+  const peak = preStall.reduce((p, q) => (q.CL > p.CL ? q : p));
+  const ratio = opCL > 0 ? Math.sqrt(peak.CL / opCL) : NaN;
+  const aMargin = peak.a - base.aoa;
+  results.push({
+    id: 'stall', title: 'Stall & high-alpha departure check',
+    pass: Number.isFinite(ratio) && ratio >= crit.minStallSpeedRatio && aMargin >= crit.minStallAlphaMargin,
+    value: `CLmax ${fmt(peak.CL, 3)} at α_stall ${fmt(peak.a, 2)}°`,
+    criterion: `V/Vs ≥ ${crit.minStallSpeedRatio} and α margin ≥ ${crit.minStallAlphaMargin}°`,
+    details: [
+      `Operating point α ${fmt(base.aoa, 1)}°, CL ${fmt(opCL, 3)} → V/Vs = ${fmt(ratio, 2)}, α margin ${fmt(aMargin, 1)}°`,
+      Number.isFinite(ratio) ? `Stall speed at current weight ≈ ${fmt(op.velocity / ratio, 1)} m/s` : 'Stall speed not computed (current lift ≤ 0)',
+      'Stall uses an empirical CLmax model (thickness, sweep, Mach); confirm with CFD or wind-tunnel data'
+    ],
+    data: { peak, ratio, aMargin }
+  });
+
+  // 3. Transonic wave-drag check (Mach sweep at the current α and altitude)
+  const msweep = [];
+  for (let i = 0; i <= 95; i++) {
+    const M = 0.05 + i * 0.01;
+    const r = run({ mach: M });
+    msweep.push({ M, CDw: r.cdWave, CD: r.CD, CL: r.CL });
+  }
+  const crossing = (thr) => { const p = msweep.find((q) => q.CDw > thr); return p ? p.M : NaN; };
+  const Mcr = crossing(1e-5);
+  const Mdd = crossing(crit.waveDragCounts);
+  results.push({
+    id: 'wave', title: 'Transonic wave-drag check',
+    pass: base.mach < (Number.isFinite(Mdd) ? Mdd : 1.0),
+    value: `M_cr ${Number.isFinite(Mcr) ? fmt(Mcr, 2) : '> 1.0'}, M_dd ${Number.isFinite(Mdd) ? fmt(Mdd, 2) : '> 1.0'}`,
+    criterion: 'Operating Mach < M_dd (wave drag < 20 counts)',
+    details: [
+      `Operating Mach ${fmt(base.mach, 2)} → margin to M_dd ${Number.isFinite(Mdd) ? fmt(Mdd - base.mach, 2) : '> ' + fmt(1 - base.mach, 2)}`,
+      `Korn equation with t/c ${fmt(an.ref.tc * 100, 1)}% and c/4 sweep ${fmt(an.ref.sweepDeg, 1)}° at the operating α`
+    ],
+    data: { msweep, Mcr, Mdd }
+  });
+
+  // 4. Crosswind sideslip (β = 8°)
+  const xb = run({ sideslip: crit.crosswindBeta });
+  const liftRet = opCL > 0 ? xb.CL / opCL : NaN;
+  const xCG = an.ref.xLEmac + (cgPctMac / 100) * an.ref.c;
+  const aft = (an.xSideCentroid - xCG) / an.length;
+  results.push({
+    id: 'crosswind', title: `Crosswind sideslip check (β = ${crit.crosswindBeta}°)`,
+    pass: Number.isFinite(liftRet) && liftRet >= crit.minLiftRetention && aft >= crit.minSideCentroidAft,
+    value: `Lift retained ${fmt(liftRet * 100, 1)}%, side force ${fmt(xb.sideForceN / 1000, 3)} kN`,
+    criterion: `Lift ≥ ${crit.minLiftRetention * 100}% and lateral-area centroid ≥ ${crit.minSideCentroidAft * 100}% of length aft of CG`,
+    details: [
+      `Lateral-area centroid ${fmt(aft * 100, 1)}% of length ${aft >= 0 ? 'aft of' : 'ahead of'} the CG (${aft >= crit.minSideCentroidAft ? 'weathercock-stable tendency' : 'weak or unstable directional tendency'})`,
+      `L/D at β: ${fmt(xb.LD, 1)} vs ${fmt(op.LD, 1)} at β = 0`,
+      'Directional check is a geometric heuristic (side area vs CG), not a computed Cnβ'
+    ],
+    data: { liftRet, aft, xb }
+  });
+
+  // 5. Longitudinal static stability
+  const xnpPct = op.xNpFraction * 100;
+  const SM = op.xNpFraction - cgPctMac / 100;
+  const dx = ((cgPctMac / 100 - 0.25) * an.ref.c * mpu) / Math.max(op.cRef, 1e-9);
+  const trimPts = sweep.filter((p) => p.a <= peak.a).map((p) => ({ ...p, CMcg: p.CM + p.CL * dx }));
+  let trim = null;
+  for (let i = 1; i < trimPts.length; i++) {
+    const p = trimPts[i - 1], q = trimPts[i];
+    if (p.CMcg >= 0 && q.CMcg < 0) {
+      const t = p.CMcg / (p.CMcg - q.CMcg);
+      trim = { a: p.a + t * (q.a - p.a), CL: p.CL + t * (q.CL - p.CL) };
+      break;
+    }
+  }
+  results.push({
+    id: 'stability', title: 'Longitudinal static stability check',
+    pass: SM >= crit.minStaticMargin,
+    value: `Static margin ${fmt(SM * 100, 1)}% MAC (NP at ${fmt(xnpPct, 1)}% MAC, CG at ${fmt(cgPctMac, 1)}%)`,
+    criterion: `Static margin ≥ ${crit.minStaticMargin * 100}% MAC`,
+    details: [
+      SM < crit.minStaticMargin
+        ? `Move the CG forward by ≥ ${fmt((crit.minStaticMargin - SM) * an.ref.c * mpu * 1000, 0)} mm (to ≤ ${fmt(xnpPct - crit.minStaticMargin * 100, 1)}% MAC) for a ${crit.minStaticMargin * 100}% margin`
+        : SM > crit.maxStaticMargin ? `Above ${crit.maxStaticMargin * 100}% MAC: very stable, expect high trim drag / sluggish pitch` : 'Within the usual 5–30% MAC band',
+      !trim
+        ? 'No equilibrium without control deflection between −4° and stall: needs elevator/elevon trim or reflex'
+        : trim.CL < 0.05
+          ? `Natural trim only at CL ≈ ${fmt(trim.CL, 3)} (α ≈ ${fmt(trim.a, 1)}°): positive-lift flight needs up-elevon or a reflexed airfoil`
+          : `Trims with no control deflection at α ≈ ${fmt(trim.a, 2)}°, CL ≈ ${fmt(trim.CL, 3)}`,
+      `Neutral point from the vortex lattice on your planform (MAC ${fmt(an.ref.c * mpu * 1000, 0)} mm, LE of MAC at x = ${fmt((an.ref.xLEmac - an.bbox.min[0]) * mpu * 1000, 0)} mm from the nose)`
+    ],
+    data: { SM, xnpPct, trim, trimPts }
+  });
+
+  const passed = results.filter((r) => r.pass).length;
+  return {
+    results, passed, total: results.length, overall: passed === results.length,
+    condition: { mach: base.mach, aoa: base.aoa, altitude: base.altitude, cgPctMac, V: op.velocity, CL: opCL, LD: op.LD },
+    sweep, criteria: crit
   };
 }
 
@@ -1289,7 +1469,7 @@ function turboColor(x) {
 // ============================================================================
 // 2. PYFLUENT + MODEL CONTEXT PROTOCOL (MCP) PYTHON SERVER CODE GENERATOR
 // ============================================================================
-function generatePyFluentMCPCode(state, aero) {
+function generatePyFluentMCPCode(state, aero, cadInfo) {
   // Emits the known-working aero_mcp_server.py verbatim; only the default
   // arguments of run_automated_external_aero_cfd() change with the app state.
   // Mesh-size defaults (prism_layers=5, iterations=50, cpu_cores=4) stay at the
@@ -1308,7 +1488,18 @@ function generatePyFluentMCPCode(state, aero) {
     chord: pyFloat(aero.hasModel ? aero.cRef : 0.35, 4),
     area: pyFloat(aero.hasModel ? aero.Sref : 0.65, 4),
     yplus: pyFloat(state.targetYPlus, 2),
-    turb: state.turbulence || 'k-omega-sst'
+    turb: state.turbulence || 'k-omega-sst',
+    // CAD axes -> tunnel axes (nose -X, up +Z, span +Y). Viewer body frame is (x aft, y up, z span),
+    // so tunnel = [x_body, -z_body, y_body] = [R[0], -R[2], R[1]] applied to CAD coordinates.
+    orient: (() => {
+      const R = cadInfo?.R;
+      const M = R ? [R[0], R[2].map((v) => -v), R[1]] : [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+      return `[${M.map((row) => `[${row.map((v) => pyFloat(v, 1)).join(', ')}]`).join(', ')}]`;
+    })(),
+    meshLevel: { coarse: 'coarse', medium: 'medium', fine: 'fine', ultra: 'fine' }[state.meshDensity] || 'medium',
+    estimate: aero.hasModel
+      ? `{"CL": ${pyFloat(aero.CL, 5)}, "CD": ${pyFloat(aero.CD, 6)}, "CM": ${pyFloat(aero.CM, 5)}, "L_over_D": ${pyFloat(aero.LD, 3)}, "lift_N": ${pyFloat(aero.liftN, 3)}, "drag_N": ${pyFloat(aero.dragN, 4)}}`
+      : '{}'
   };
   return String.raw`#!/usr/bin/env python3
 """
@@ -1318,9 +1509,12 @@ wind tunnel ('velocity_inlet', 'pressure_outlet', 'symmetry_tunnel') and returns
 converged Ansys Fluent CL, CD, Lift (N), and Drag (N).
 """
 
+import datetime
+import json
 import math
 import os
 import struct
+import time
 import numpy as np
 
 try:
@@ -1438,6 +1632,9 @@ def _build_wind_tunnel_zones(bx0, by0, bz0, bx1, by1, bz1, nx=10, ny=8, nz=8) ->
 
 def _write_multi_solid_ascii_stl(filepath: str, solids: dict):
     """Writes a multi-solid ASCII STL so Fluent creates separate named face zones."""
+    fmt = ("  facet normal %.6e %.6e %.6e\n    outer loop\n"
+           "      vertex %.6e %.6e %.6e\n      vertex %.6e %.6e %.6e\n      vertex %.6e %.6e %.6e\n"
+           "    endloop\n  endfacet")
     with open(filepath, "w", encoding="ascii") as f:
         for solid_name, tris in solids.items():
             u = tris[:, 1] - tris[:, 0]
@@ -1447,80 +1644,180 @@ def _write_multi_solid_ascii_stl(filepath: str, solids: dict):
             valid = lens[:, 0] > 1e-12
             tris = tris[valid]
             norms = norms[valid] / lens[valid]
-
             f.write(f"solid {solid_name}\n")
-            lines = []
-            for t, n in zip(tris, norms):
-                lines.append(
-                    f"  facet normal {n[0]:.6e} {n[1]:.6e} {n[2]:.6e}\n"
-                    f"    outer loop\n"
-                    f"      vertex {t[0,0]:.6e} {t[0,1]:.6e} {t[0,2]:.6e}\n"
-                    f"      vertex {t[1,0]:.6e} {t[1,1]:.6e} {t[1,2]:.6e}\n"
-                    f"      vertex {t[2,0]:.6e} {t[2,1]:.6e} {t[2,2]:.6e}\n"
-                    f"    endloop\n"
-                    f"  endfacet\n"
-                )
-            f.writelines(lines)
+            if len(tris):
+                np.savetxt(f, np.hstack([norms, tris.reshape(-1, 9)]), fmt=fmt)
             f.write(f"endsolid {solid_name}\n")
 
 
-def prepare_student_safe_external_stl(input_stl_path: str, grid_res: int = 96):
+def _rotation_matrix(axis, angle_rad):
+    """Right-handed rotation about 'axis' by angle_rad (Rodrigues)."""
+    a = np.asarray(axis, dtype=np.float64)
+    x, y, z = a / np.linalg.norm(a)
+    c, s = math.cos(angle_rad), math.sin(angle_rad)
+    C = 1.0 - c
+    return np.array([
+        [c + x * x * C, x * y * C - z * s, x * z * C + y * s],
+        [y * x * C + z * s, c + y * y * C, y * z * C - x * s],
+        [z * x * C - y * s, z * y * C + x * s, c + z * z * C]
+    ])
+
+
+def _watertight_check(tris):
+    """Returns (is_watertight, open_edges, nonmanifold_edges) after welding identical vertices."""
+    v = tris.reshape(-1, 3)
+    vmin = v.min(axis=0)
+    scale = max(float(np.ptp(v, axis=0).max()), 1e-12)
+    q = np.round((v - vmin) / (scale * 1e-6)).astype(np.int64)
+    key = (q[:, 0] << 42) | (q[:, 1] << 21) | q[:, 2]
+    _, inv = np.unique(key, return_inverse=True)
+    f = np.asarray(inv).reshape(-1, 3).astype(np.int64)
+    f = f[(f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 0] != f[:, 2])]
+    e = np.sort(np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
+    n_v = int(f.max()) + 1 if len(f) else 1
+    _, counts = np.unique(e[:, 0] * n_v + e[:, 1], return_counts=True)
+    n_open, n_nm = int(np.sum(counts == 1)), int(np.sum(counts > 2))
+    return (n_open == 0 and n_nm == 0), n_open, n_nm
+
+
+def _voxel_rebuild(tris_m: np.ndarray, grid_res: int, min_thickness_m: float = 0.0, close_gap_m: float = 0.0) -> np.ndarray:
     """
-    Reconstructs a 100% 2-manifold, watertight, Taubin-smoothed aircraft surface
-    ('wall_aircraft') + wind-tunnel ('velocity_inlet', 'pressure_outlet', 'symmetry_tunnel').
+    Watertight 2-manifold surface from a fine voxel grid: dense surface sampling,
+    flood-filled interior, marching tetrahedra, Taubin smoothing.
+    min_thickness_m: every surface is offset outward by half of this, so thin parts (trailing
+    edges, thin tails) are at least about this thick. It must be >= the surface cell size, otherwise
+    Fluent's remeshed upper and lower skins cross ("edge intersects face").
+    close_gap_m: gaps between parts narrower than this are bridged (morphological closing), for
+    the same reason: two surfaces closer than ~1 cell cannot be meshed without intersecting.
     """
-    with open(input_stl_path, "rb") as f:
-        header = f.read(84)
-        n_tris = struct.unpack("<I", header[80:84])[0]
-        raw = np.fromfile(f, dtype=np.dtype([
-            ("normal", "<f4", (3,)),
-            ("v", "<f4", (3, 3)),
-            ("attr", "<u2")
-        ]), count=n_tris)
-
-    verts = raw["v"].reshape(-1, 3).astype(np.float64)
-    vmin, vmax = verts.min(axis=0), verts.max(axis=0)
-    extents = vmax - vmin
-    max_dim_raw = float(extents.max())
-
-    unit_scale = 0.001 if max_dim_raw > 300 else (0.01 if max_dim_raw > 90 else 1.0)
-    detected_unit = "mm" if unit_scale == 0.001 else ("cm" if unit_scale == 0.01 else "m")
-
-    center = 0.5 * (vmin + vmax)
-    verts_m = (verts - center) * unit_scale
-    tris_m = verts_m.reshape(-1, 3, 3)
+    verts_m = tris_m.reshape(-1, 3)
     bmin, bmax = verts_m.min(axis=0), verts_m.max(axis=0)
     bsize = bmax - bmin
-    max_dim_m = float(bsize.max())
-
-    h = max_dim_m / grid_res
-    pad = 4 * h
+    h = float(bsize.max()) / grid_res
+    if min_thickness_m > 0:
+        h = min(h, 0.8 * min_thickness_m)  # resolve the thin parts we are about to thicken
+    extra = 0.5 * min_thickness_m / h       # outward offset in voxels
+    pad = (4 + int(math.ceil(extra))) * h
     origin = bmin - pad
     nx, ny, nz = (np.ceil((bsize + 2 * pad) / h).astype(int) + 2).tolist()
     surf = np.zeros((nx, ny, nz), dtype=bool)
 
+    def mark(pts):
+        idx = np.floor((pts - origin) / h).astype(int)
+        idx[:, 0] = np.clip(idx[:, 0], 1, nx - 2)
+        idx[:, 1] = np.clip(idx[:, 1], 1, ny - 2)
+        idx[:, 2] = np.clip(idx[:, 2], 1, nz - 2)
+        surf[idx[:, 0], idx[:, 1], idx[:, 2]] = True
+
     v0, v1, v2 = tris_m[:, 0], tris_m[:, 1], tris_m[:, 2]
-    for a in (0.0, 0.25, 0.5, 0.75, 1.0):
-        for b in np.linspace(0.0, 1.0 - a, max(1, int(round((1.0 - a) * 4)) + 1)):
-            pts = v0 * (1.0 - a - b) + v1 * a + v2 * b
-            idx = np.floor((pts - origin) / h).astype(int)
-            idx[:, 0] = np.clip(idx[:, 0], 1, nx - 2)
-            idx[:, 1] = np.clip(idx[:, 1], 1, ny - 2)
-            idx[:, 2] = np.clip(idx[:, 2], 1, nz - 2)
-            surf[idx[:, 0], idx[:, 1], idx[:, 2]] = True
+    edge = np.max(np.stack([np.linalg.norm(v1 - v0, axis=1), np.linalg.norm(v2 - v1, axis=1),
+                            np.linalg.norm(v0 - v2, axis=1)]), axis=0)
+    nsub = np.clip(np.ceil(edge / (0.45 * h)).astype(int), 1, 96)
+    for k in np.unique(nsub):
+        sel = nsub == k
+        A, B, C = v0[sel], v1[sel], v2[sel]
+        for i in range(k + 1):
+            for j in range(k + 1 - i):
+                a, b = i / k, j / k
+                mark(A * (1.0 - a - b) + B * a + C * b)
 
-    thick = surf.copy()
-    for dx, dy, dz in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]:
-        thick[1:-1, 1:-1, 1:-1] |= surf[1 + dx:nx - 1 + dx, 1 + dy:ny - 1 + dy, 1 + dz:nz - 1 + dz]
+    def dilate(m, k):
+        for _ in range(k):
+            g = m.copy()
+            g[1:] |= m[:-1]; g[:-1] |= m[1:]
+            g[:, 1:] |= m[:, :-1]; g[:, :-1] |= m[:, 1:]
+            g[:, :, 1:] |= m[:, :, :-1]; g[:, :, :-1] |= m[:, :, 1:]
+            m = g
+        return m
 
-    phi = np.where(thick, -1.0, 1.0).astype(np.float64)
-    for _ in range(2):
-        phi[1:-1, 1:-1, 1:-1] = (
-            phi[1:-1, 1:-1, 1:-1] * 2.0 +
-            phi[2:, 1:-1, 1:-1] + phi[:-2, 1:-1, 1:-1] +
-            phi[1:-1, 2:, 1:-1] + phi[1:-1, :-2, 1:-1] +
-            phi[1:-1, 1:-1, 2:] + phi[1:-1, 1:-1, :-2]
-        ) / 8.0
+    def erode(m, k):
+        return ~dilate(~m, k)
+
+    def flood_fill_solid(shell):
+        try:
+            from scipy import ndimage
+            return ndimage.binary_fill_holes(shell)
+        except ImportError:
+            ext = np.zeros_like(shell)
+            ext[0, :, :] = ext[-1, :, :] = True
+            ext[:, 0, :] = ext[:, -1, :] = True
+            ext[:, :, 0] = ext[:, :, -1] = True
+            ext &= ~shell
+            count = int(ext.sum())
+            while True:
+                ext = dilate(ext, 1) & ~shell
+                new_count = int(ext.sum())
+                if new_count == count:
+                    break
+                count = new_count
+            return ~ext
+
+    # Close small holes (open edges, tiny gaps) before filling; escalate if the interior still leaks.
+    n_surf = int(surf.sum())
+    for k in (0, 2, 4, 6):
+        shell = dilate(surf, k) if k else surf
+        solid = flood_fill_solid(shell)
+        if k:
+            solid = erode(solid, k) | surf
+        if int(solid.sum()) - n_surf > 0.25 * n_surf:
+            break
+
+    k_gap = int(math.ceil(0.5 * close_gap_m / h + 0.25)) if close_gap_m > 0 else 0
+    if k_gap:
+        try:
+            from scipy import ndimage
+            cube = np.ones((3, 3, 3), dtype=bool)  # cube element also bridges thin parts that meet edge-on
+            closed = ndimage.binary_closing(np.pad(solid, k_gap + 1), structure=cube, iterations=k_gap)
+            solid = closed[k_gap + 1:-(k_gap + 1), k_gap + 1:-(k_gap + 1), k_gap + 1:-(k_gap + 1)] | solid
+        except ImportError:
+            def dilate_cube(m, k):
+                for _ in range(k):
+                    for ax in range(3):
+                        g = m.copy()
+                        sl_a = [slice(None)] * 3; sl_b = [slice(None)] * 3
+                        sl_a[ax] = slice(1, None); sl_b[ax] = slice(None, -1)
+                        g[tuple(sl_a)] |= m[tuple(sl_b)]
+                        g[tuple(sl_b)] |= m[tuple(sl_a)]
+                        m = g
+                return m
+            solid = ~dilate_cube(~dilate_cube(solid, k_gap), k_gap) | solid
+
+    try:
+        from scipy import ndimage
+        d_out, near = ndimage.distance_transform_edt(~solid, return_indices=True)
+        d_in = ndimage.distance_transform_edt(solid)
+        sdf = np.where(solid, -(d_in - 0.5), d_out - 0.5)
+        if extra > 0:
+            # Selective thickening: only parts thinner than min_thickness are pushed outward.
+            # Local half-thickness ~ max inside-distance within the target radius.
+            r = max(1, int(math.ceil(extra)) + 1)
+            half_t = ndimage.maximum_filter(d_in, size=2 * r + 1)
+            half_t_at_surface = half_t[near[0], near[1], near[2]]  # carry to exterior voxels
+            del near
+            need = np.clip(extra + 0.5 - half_t_at_surface, 0.0, extra)
+            need = ndimage.gaussian_filter(need, 1.0)
+            extra = need  # per-voxel offset field instead of a uniform one
+    except ImportError:
+        occ = np.where(solid, -1.0, 1.0)
+        for _ in range(2):
+            occ[1:-1, 1:-1, 1:-1] = (
+                occ[1:-1, 1:-1, 1:-1] * 2.0 +
+                occ[2:, 1:-1, 1:-1] + occ[:-2, 1:-1, 1:-1] +
+                occ[1:-1, 2:, 1:-1] + occ[1:-1, :-2, 1:-1] +
+                occ[1:-1, 1:-1, 2:] + occ[1:-1, 1:-1, :-2]
+            ) / 8.0
+        sdf = np.where(solid, -0.5, 0.5) + 0.5 * occ
+        # without scipy, thicken by whole-voxel dilation
+        solid_t = dilate(solid, int(round(extra)))
+        sdf = np.where(solid_t & ~solid, -0.25, sdf)
+        extra = extra - round(extra)
+    # zero level near the sampled surface (~1/8 voxel out), pushed outward by 'extra' voxels
+    phi = (sdf - extra + 0.375).astype(np.float64)
+    return _marching_tets(phi, origin, h, nx, ny, nz, taubin_iters=8)
+
+
+def _marching_tets(phi, origin, h, nx, ny, nz, taubin_iters=8):
+    phi = phi.copy()
     phi[0, :, :] = phi[-1, :, :] = 1.0
     phi[:, 0, :] = phi[:, -1, :] = 1.0
     phi[:, :, 0] = phi[:, :, -1] = 1.0
@@ -1539,12 +1836,12 @@ def prepare_student_safe_external_stl(input_stl_path: str, grid_res: int = 96):
 
     stride_y = nx + 1
     stride_z = (nx + 1) * (ny + 1)
+    n_grid_verts = np.int64((nx + 1) * (ny + 1) * (nz + 1))
 
     def grid_vid(ijk):
-        return ijk[:, 0] + ijk[:, 1] * stride_y + ijk[:, 2] * stride_z
+        return ijk[:, 0].astype(np.int64) + ijk[:, 1] * stride_y + ijk[:, 2].astype(np.int64) * stride_z
 
     edge_keys_list, edge_p0_list, edge_p1_list, edge_val0_list, edge_val1_list = [], [], [], [], []
-
     for tet in KUHN_TETS:
         tc = [CORNER_OFFSETS[k] for k in tet]
         tp = [phi[active_ijk[:, 0] + tc[k][0], active_ijk[:, 1] + tc[k][1], active_ijk[:, 2] + tc[k][2]] for k in range(4)]
@@ -1563,18 +1860,15 @@ def prepare_student_safe_external_stl(input_stl_path: str, grid_res: int = 96):
                 for a_loc, b_loc in tri:
                     ijk_a = base_ijk + tc[a_loc]
                     ijk_b = base_ijk + tc[b_loc]
-                    va = tp[a_loc][sel]
-                    vb = tp[b_loc][sel]
                     id_a = grid_vid(ijk_a)
                     id_b = grid_vid(ijk_b)
                     lo = np.minimum(id_a, id_b)
                     hi = np.maximum(id_a, id_b)
-                    key = (lo << 24) | hi
-                    edge_keys_list.append(key)
+                    edge_keys_list.append(lo * n_grid_verts + hi)
                     edge_p0_list.append(origin + ijk_a * h)
                     edge_p1_list.append(origin + ijk_b * h)
-                    edge_val0_list.append(va)
-                    edge_val1_list.append(vb)
+                    edge_val0_list.append(tp[a_loc][sel])
+                    edge_val1_list.append(tp[b_loc][sel])
 
     all_keys = np.concatenate(edge_keys_list)
     all_p0 = np.vstack(edge_p0_list)
@@ -1583,6 +1877,7 @@ def prepare_student_safe_external_stl(input_stl_path: str, grid_res: int = 96):
     all_v1 = np.concatenate(edge_val1_list)
 
     uniq_keys, first_idx, inv = np.unique(all_keys, return_index=True, return_inverse=True)
+    inv = np.asarray(inv).reshape(-1)
     t_interp = (all_v0[first_idx] / (all_v0[first_idx] - all_v1[first_idx]))[:, None]
     t_interp = np.clip(t_interp, 0.05, 0.95)
     mesh_verts = all_p0[first_idx] + t_interp * (all_p1[first_idx] - all_p0[first_idx])
@@ -1616,8 +1911,101 @@ def prepare_student_safe_external_stl(input_stl_path: str, grid_res: int = 96):
         (mesh_faces[:, 2] != mesh_faces[:, 0])
     )
     mesh_faces = mesh_faces[keep_f]
-    mesh_verts = _taubin_smooth(mesh_verts, mesh_faces, iterations=12)
-    aircraft_tris = mesh_verts[mesh_faces]
+    mesh_verts = _taubin_smooth(mesh_verts, mesh_faces, iterations=taubin_iters)
+    return mesh_verts[mesh_faces]
+
+
+def _legacy_rebuild(tris_m: np.ndarray, grid_res: int = 96) -> np.ndarray:
+    """
+    The original (known-to-mesh) reconstruction: coarse grid + one-voxel dilation. Every gap and
+    thin edge is merged, so it always meshes, but the shape is inflated (drag reads high).
+    """
+    verts_m = tris_m.reshape(-1, 3)
+    bmin, bmax = verts_m.min(axis=0), verts_m.max(axis=0)
+    bsize = bmax - bmin
+    max_dim_m = float(bsize.max())
+    h = max_dim_m / grid_res
+    pad = 4 * h
+    origin = bmin - pad
+    nx, ny, nz = (np.ceil((bsize + 2 * pad) / h).astype(int) + 2).tolist()
+    surf = np.zeros((nx, ny, nz), dtype=bool)
+    v0, v1, v2 = tris_m[:, 0], tris_m[:, 1], tris_m[:, 2]
+    for a in (0.0, 0.25, 0.5, 0.75, 1.0):
+        for b in np.linspace(0.0, 1.0 - a, max(1, int(round((1.0 - a) * 4)) + 1)):
+            pts = v0 * (1.0 - a - b) + v1 * a + v2 * b
+            idx = np.floor((pts - origin) / h).astype(int)
+            idx[:, 0] = np.clip(idx[:, 0], 1, nx - 2)
+            idx[:, 1] = np.clip(idx[:, 1], 1, ny - 2)
+            idx[:, 2] = np.clip(idx[:, 2], 1, nz - 2)
+            surf[idx[:, 0], idx[:, 1], idx[:, 2]] = True
+    thick = surf.copy()
+    for dx, dy, dz in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]:
+        thick[1:-1, 1:-1, 1:-1] |= surf[1 + dx:nx - 1 + dx, 1 + dy:ny - 1 + dy, 1 + dz:nz - 1 + dz]
+    phi = np.where(thick, -1.0, 1.0).astype(np.float64)
+    for _ in range(2):
+        phi[1:-1, 1:-1, 1:-1] = (
+            phi[1:-1, 1:-1, 1:-1] * 2.0 +
+            phi[2:, 1:-1, 1:-1] + phi[:-2, 1:-1, 1:-1] +
+            phi[1:-1, 2:, 1:-1] + phi[1:-1, :-2, 1:-1] +
+            phi[1:-1, 1:-1, 2:] + phi[1:-1, 1:-1, :-2]
+        ) / 8.0
+    return _marching_tets(phi, origin, h, nx, ny, nz, taubin_iters=12)
+
+
+def prepare_student_safe_external_stl(input_stl_path: str, grid_res: int = 256, geometry_mode: str = "auto",
+                                      orientation=None, aoa_deg: float = 0.0, sideslip_deg: float = 0.0,
+                                      min_thickness_m: float = 0.0, allow_original: bool = True,
+                                      close_gap_m: float = 0.0):
+    """
+    Places the aircraft in the tunnel frame (nose -> -X, up -> +Z, span -> Y), pitches it
+    nose-up by aoa_deg and yaws it by sideslip_deg, then writes 'wall_aircraft' plus the
+    wind-tunnel zones ('velocity_inlet', 'pressure_outlet', 'symmetry_tunnel').
+
+    geometry_mode: "original" = use your triangles as-is (best accuracy, needs a watertight STL)
+                   "rebuild"  = watertight voxel reconstruction (robust, slightly smoothed)
+                   "auto"     = original if watertight (and allow_original), otherwise rebuild
+                   "legacy"   = the original coarse, inflated reconstruction (always meshes)
+    """
+    with open(input_stl_path, "rb") as f:
+        header = f.read(84)
+        n_tris = struct.unpack("<I", header[80:84])[0]
+        raw = np.fromfile(f, dtype=np.dtype([
+            ("normal", "<f4", (3,)),
+            ("v", "<f4", (3, 3)),
+            ("attr", "<u2")
+        ]), count=n_tris)
+
+    verts = raw["v"].reshape(-1, 3).astype(np.float64)
+    vmin, vmax = verts.min(axis=0), verts.max(axis=0)
+    extents = vmax - vmin
+    max_dim_raw = float(extents.max())
+
+    unit_scale = 0.001 if max_dim_raw > 300 else (0.01 if max_dim_raw > 90 else 1.0)
+    detected_unit = "mm" if unit_scale == 0.001 else ("cm" if unit_scale == 0.01 else "m")
+
+    center = 0.5 * (vmin + vmax)
+    verts_m = (verts - center) * unit_scale
+
+    M = np.asarray(orientation if orientation is not None else np.eye(3), dtype=np.float64)
+    R = (_rotation_matrix([0.0, 0.0, 1.0], math.radians(sideslip_deg))
+         @ _rotation_matrix([0.0, 1.0, 0.0], math.radians(aoa_deg)) @ M)
+    verts_m = verts_m @ R.T
+    tris_m = verts_m.reshape(-1, 3, 3)
+    bmin, bmax = verts_m.min(axis=0), verts_m.max(axis=0)
+    max_dim_m = float((bmax - bmin).max())
+
+    watertight, n_open, n_nm = _watertight_check(tris_m)
+    use_original = geometry_mode == "original" or (geometry_mode == "auto" and watertight and allow_original)
+    if geometry_mode == "legacy":
+        aircraft_tris = _legacy_rebuild(tris_m)
+        mode_used = "legacy"
+    elif use_original:
+        area = np.linalg.norm(np.cross(tris_m[:, 1] - tris_m[:, 0], tris_m[:, 2] - tris_m[:, 0]), axis=1)
+        aircraft_tris = tris_m[area > 1e-14]
+        mode_used = "original"
+    else:
+        aircraft_tris = _voxel_rebuild(tris_m, grid_res, min_thickness_m, close_gap_m)
+        mode_used = "rebuild"
 
     pad_box = max_dim_m * 2.5
     tunnel_zones = _build_wind_tunnel_zones(
@@ -1636,64 +2024,605 @@ def prepare_student_safe_external_stl(input_stl_path: str, grid_res: int = 96):
         "out_stl": out_stl,
         "orig_triangles": int(n_tris),
         "ready_triangles": int(total_tris),
+        "aircraft_triangles": int(len(aircraft_tris)),
         "orig_unit": detected_unit,
-        "max_dim_m": round(max_dim_m, 4)
+        "max_dim_m": round(max_dim_m, 4),
+        "watertight": bool(watertight),
+        "open_edges": n_open,
+        "nonmanifold_edges": n_nm,
+        "geometry_mode_used": mode_used,
+        "min_thickness_m": round(min_thickness_m, 5) if mode_used == "rebuild" else 0.0,
+        "close_gap_m": round(close_gap_m, 5) if mode_used == "rebuild" else 0.0,
+        "_aircraft_tris": aircraft_tris
     }
 
+# ===========================================================================
+# RESULTS EXTRACTION + PDF REPORT
+# Everything below is wrapped in try/except so a reporting problem can never
+# stop the Fluent run itself. Needs matplotlib (pip install matplotlib).
+# ===========================================================================
+APP_ESTIMATE = ${P.estimate}  # AeroFlow quick estimate (VLM) at export time, for comparison
 
-def run_automated_external_aero_cfd(
-    cad_file_path: str = "${P.cad}",
-    mach: float = ${P.mach},
-    aoa_deg: float = ${P.aoa},
-    sideslip_deg: float = ${P.beta},
-    altitude_m: float = ${P.alt},
-    ref_chord_m: float = ${P.chord},
-    ref_area_m2: float = ${P.area},
-    target_y_plus: float = ${P.yplus},
-    prism_layers: int = 5,
-    turbulence_model: str = "${P.turb}",
-    iterations: int = 50,
-    cpu_cores: int = 4
-) -> dict:
-    """Prepares a 4-zone wind-tunnel STL and executes headless Ansys Fluent."""
-    abs_path = os.path.abspath(cad_file_path)
-    if not os.path.exists(abs_path):
-        return {"status": "FILE_NOT_FOUND", "error": f"File not found: {abs_path}"}
 
-    print(f"[AeroFlow MCP] Wrapping {os.path.basename(abs_path)} + 3-zone wind tunnel...")
-    prep = prepare_student_safe_external_stl(abs_path)
-    max_dim_m = prep["max_dim_m"]
-    print(
-        f"[AeroFlow MCP] STL ready: {prep['ready_triangles']:,} manifold tris "
-        f"(zones: wall_aircraft, velocity_inlet, pressure_outlet, symmetry_tunnel)"
-    )
+def _axis_vector(axis: str) -> np.ndarray:
+    axis = (axis or "+z").strip().lower()
+    v = np.zeros(3)
+    letter = axis[-1] if axis and axis[-1] in "xyz" else "z"
+    v["xyz".index(letter)] = -1.0 if axis.startswith("-") else 1.0
+    return v
 
-    T0, P0, L, R, g0 = 288.15, 101325.0, 0.0065, 287.058, 9.80665
-    T_inf = T0 - L * min(altitude_m, 11000.0)
-    p_inf = P0 * (T_inf / T0) ** (g0 / (L * R))
-    rho_inf = p_inf / (R * T_inf)
-    a_inf = math.sqrt(1.4 * R * T_inf)
-    U_inf = max(mach * a_inf, 1.0)
-    mu_inf = (1.458e-6 * (T_inf ** 1.5)) / (T_inf + 110.4)
-    Re_c = (rho_inf * U_inf * max(ref_chord_m, 0.05)) / mu_inf
 
-    alpha_r = math.radians(aoa_deg)
-    beta_r = math.radians(sideslip_deg)
-    flow_dir = [
-        math.cos(alpha_r) * math.cos(beta_r),
-        math.sin(alpha_r) * math.cos(beta_r),
-        math.sin(beta_r)
-    ]
-
-    print(f"[AeroFlow MCP] Launching headless Ansys Fluent on {cpu_cores} cores...")
-    meshing = pyfluent.launch_fluent(
-        mode="meshing",
-        precision="double",
-        processor_count=cpu_cores,
-        ui_mode="no_gui"
-    )
-
+def _first_number(obj):
+    if isinstance(obj, bool):
+        return None
+    if isinstance(obj, (int, float, np.floating, np.integer)):
+        return float(obj)
+    if isinstance(obj, dict):
+        for v in obj.values():
+            r = _first_number(v)
+            if r is not None:
+                return r
+        return None
+    if isinstance(obj, (list, tuple, np.ndarray)):
+        for v in obj:
+            r = _first_number(v)
+            if r is not None:
+                return r
+        return None
     try:
+        return float(obj)
+    except Exception:
+        return None
+
+
+def _aircraft_wall_zones(solver):
+    names = []
+    try:
+        names = list(solver.setup.boundary_conditions.wall.keys())
+    except Exception:
+        pass
+    air = [n for n in names if "aircraft" in n.lower()]
+    other = [n for n in names if "tunnel" not in n.lower() and "symmetry" not in n.lower()]
+    return air or other or names or ["wall_aircraft"]
+
+
+def _create_force_reports(solver, walls, up_vec, span_vec, notes):
+    """Force along +X (drag), along 'up' (lift), along span (side) + pitching moment."""
+    rd = solver.solution.report_definitions
+    defs = {
+        "aeroflow_fx": ("force", [1.0, 0.0, 0.0]),
+        "aeroflow_fup": ("force", [float(c) for c in up_vec]),
+        "aeroflow_fspan": ("force", [float(c) for c in span_vec]),
+        "aeroflow_mpitch": ("moment", [float(c) for c in span_vec]),
+    }
+    created = []
+    for name, (kind, vec) in defs.items():
+        try:
+            coll = getattr(rd, kind)
+            try:
+                coll[name] = {}
+            except Exception:
+                coll.create(name)
+            obj = coll[name]
+            try:
+                obj.zones = walls
+            except Exception:
+                obj.thread_names = walls
+            if kind == "force":
+                obj.force_vector = vec
+            else:
+                obj.mom_axis = vec
+                obj.mom_center = [0.0, 0.0, 0.0]
+            created.append(name)
+        except Exception as exc:
+            notes.append(f"Could not create report definition '{name}': {exc}")
+    return created
+
+
+def _compute_reports(solver, names, notes):
+    out = {}
+    rd = solver.solution.report_definitions
+    try:
+        raw = rd.compute(report_defs=list(names))
+        items = raw if isinstance(raw, (list, tuple)) else [raw]
+        for item in items:
+            if isinstance(item, dict):
+                for k, v in item.items():
+                    if k in names:
+                        out[k] = _first_number(v)
+    except Exception as exc:
+        notes.append(f"Report compute (batch) failed: {exc}")
+    for name in names:
+        if out.get(name) is None:
+            try:
+                out[name] = _first_number(rd.compute(report_defs=[name]))
+            except Exception:
+                pass
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def _residual_history(solver, notes):
+    getters = [
+        lambda: solver.monitors.get_monitor_set_data(monitor_set_name="residual"),
+        lambda: solver.monitors_manager.get_monitor_set_data(monitor_set_name="residual"),
+    ]
+    for get in getters:
+        try:
+            data = get()
+            if isinstance(data, (list, tuple)) and len(data) == 2 and isinstance(data[1], dict):
+                its = np.asarray(data[0], dtype=float)
+                series = {k: np.asarray(v, dtype=float) for k, v in data[1].items() if len(v) == len(its)}
+                if len(its) and series:
+                    return its, series
+        except Exception as exc:
+            notes.append(f"Residual history not available via this API: {exc}")
+    return None
+
+
+def _read_fluent_ascii(path):
+    with open(path, "r", errors="ignore") as f:
+        header = f.readline()
+    names = [h.strip().lower() for h in header.replace("\t", ",").split(",") if h.strip()]
+    if len(names) < 2:
+        names = header.lower().split()
+        data = np.genfromtxt(path, skip_header=1)
+    else:
+        data = np.genfromtxt(path, delimiter=",", skip_header=1)
+    if data.ndim == 1:
+        data = data[None, :]
+    cols = {n: data[:, i] for i, n in enumerate(names) if i < data.shape[1]}
+    return cols if len(cols.get(names[0], [])) else None
+
+
+def _export_surface_data(solver, walls, path, notes):
+    fields = ["pressure-coefficient", "skin-friction-coef"]
+    attempts = [
+        ("settings API", lambda: solver.file.export.ascii(
+            file_name=path, surface_name_list=walls, delimiter="comma",
+            cell_func_domain=fields, location="node")),
+        ("TUI", lambda: solver.tui.file.export.ascii(path, *walls, "()", "yes", *fields, "()", "no")),
+    ]
+    for label, fn in attempts:
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+            fn()
+            if os.path.exists(path) and os.path.getsize(path) > 0:
+                cols = _read_fluent_ascii(path)
+                if cols:
+                    return cols
+        except Exception as exc:
+            notes.append(f"Surface export via {label} failed: {exc}")
+    return None
+
+
+def _col(cols, key):
+    for k, v in cols.items():
+        if key in k:
+            return v
+    return None
+
+
+def _load_stl_points(path, max_tris=120000):
+    """Original STL triangle centroids in metres, centred the same way as the Fluent model."""
+    with open(path, "rb") as f:
+        header = f.read(84)
+        n_tris = struct.unpack("<I", header[80:84])[0]
+        raw = np.fromfile(f, dtype=np.dtype([
+            ("normal", "<f4", (3,)), ("v", "<f4", (3, 3)), ("attr", "<u2")
+        ]), count=n_tris)
+    verts = raw["v"].astype(np.float64)
+    flat = verts.reshape(-1, 3)
+    vmin, vmax = flat.min(axis=0), flat.max(axis=0)
+    max_dim_raw = float((vmax - vmin).max())
+    unit_scale = 0.001 if max_dim_raw > 300 else (0.01 if max_dim_raw > 90 else 1.0)
+    cent = (verts.mean(axis=1) - 0.5 * (vmin + vmax)) * unit_scale
+    if len(cent) > max_tris:
+        cent = cent[np.random.default_rng(0).choice(len(cent), max_tris, replace=False)]
+    return cent
+
+
+def _final_coefficients(ctx):
+    if not ctx["history"]:
+        return {}
+    vals = ctx["history"][-1][1]
+    q = ctx["atmosphere"]["q_inf_Pa"]
+    S = ctx["inputs"]["ref_area_m2"]
+    c = ctx["inputs"]["ref_chord_m"]
+    out = {}
+    D, L = vals.get("aeroflow_fx"), vals.get("aeroflow_fup")
+    Y, M = vals.get("aeroflow_fspan"), vals.get("aeroflow_mpitch")
+    if L is not None:
+        out["lift_N"], out["CL"] = round(L, 4), round(L / (q * S), 5)
+    if D is not None:
+        out["drag_N"], out["CD"] = round(D, 4), round(D / (q * S), 6)
+    if Y is not None:
+        out["side_force_N"], out["CY"] = round(Y, 4), round(Y / (q * S), 5)
+    if M is not None:
+        out["pitch_moment_Nm"], out["CM"] = round(M, 5), round(M / (q * S * c), 5)
+    if L is not None and D:
+        out["L_over_D"] = round(L / D, 3)
+    return out
+
+
+def _fmt(v, d=4):
+    if v is None:
+        return "n/a"
+    if isinstance(v, (int, float, np.floating)):
+        return f"{v:.{d}g}" if abs(v) >= 1e5 or (0 < abs(v) < 1e-3) else f"{v:.{d}f}".rstrip("0").rstrip(".")
+    return str(v)
+
+
+def _write_pdf_report(pdf_path, ctx):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    up = ctx["up_vec"]
+    ui = int(np.argmax(np.abs(up)))
+    usign = float(np.sign(up[ui])) or 1.0
+    si = [i for i in (0, 1, 2) if i not in (0, ui)][0] if ui != 0 else 1
+    ax_name = "XYZ"
+    coef = ctx.get("coefficients", {})
+    inp, atm = ctx["inputs"], ctx["atmosphere"]
+    page_no = [0]
+
+    def new_page(title):
+        fig = plt.figure(figsize=(8.5, 11))
+        page_no[0] += 1
+        fig.text(0.06, 0.965, "AeroFlow CFD Report", fontsize=9, color="#0e7490", fontweight="bold")
+        fig.text(0.94, 0.965, f"{os.path.basename(ctx['cad_file'])}  |  page {page_no[0]}", fontsize=8, color="#64748b", ha="right")
+        fig.text(0.06, 0.935, title, fontsize=15, fontweight="bold", color="#0f172a")
+        fig.add_artist(matplotlib.lines.Line2D([0.06, 0.94], [0.925, 0.925], color="#06b6d4", lw=1.5))
+        return fig
+
+    def table(fig, rect, rows, col_labels=None, title=None, fs=8.5):
+        ax = fig.add_axes(rect)
+        ax.axis("off")
+        if title:
+            ax.set_title(title, loc="left", fontsize=10.5, fontweight="bold", color="#0f172a")
+        widths = [0.42, 0.58] if len(rows[0]) == 2 else None
+        t = ax.table(cellText=rows, colLabels=col_labels, loc="upper left", cellLoc="left", colLoc="left", colWidths=widths)
+        t.auto_set_font_size(False)
+        t.set_fontsize(fs)
+        t.scale(1, 1.32)
+        for (r, cidx), cell in t.get_celld().items():
+            cell.set_edgecolor("#cbd5e1")
+            if r == 0 and col_labels:
+                cell.set_facecolor("#e0f2fe")
+                cell.set_text_props(fontweight="bold")
+            elif cidx == 0:
+                cell.set_facecolor("#f8fafc")
+        return ax
+
+    def scatter_view(ax, pts, values, hx, hy, depth, title, cmap="turbo", label=None, vmin=None, vmax=None):
+        order = np.argsort(depth)
+        p = pts[order]
+        if values is None:
+            sc = ax.scatter(p[:, hx], p[:, hy], c=depth[order], cmap="Greys_r", s=0.6, linewidths=0, rasterized=True)
+        else:
+            sc = ax.scatter(p[:, hx], p[:, hy], c=values[order], cmap=cmap, s=0.8, linewidths=0, vmin=vmin, vmax=vmax, rasterized=True)
+            if label:
+                cb = plt.colorbar(sc, ax=ax, fraction=0.035, pad=0.02)
+                cb.set_label(label, fontsize=8)
+                cb.ax.tick_params(labelsize=7)
+        ax.set_aspect("equal")
+        ax.set_title(title, fontsize=9.5, loc="left")
+        ax.tick_params(labelsize=7)
+        ax.set_xlabel(f"{ax_name[hx]} [m]", fontsize=8)
+        ax.set_ylabel(f"{ax_name[hy]} [m]", fontsize=8)
+
+    matplotlib.rcParams["savefig.dpi"] = 150
+    with PdfPages(pdf_path) as pdf:
+        # ---- Page 1: summary ------------------------------------------------
+        fig = new_page("Summary")
+        status = ctx["status"]
+        color = {"CONVERGED": "#059669", "MAX_ITERATIONS_REACHED": "#d97706"}.get(status, "#dc2626")
+        fig.text(0.06, 0.895, f"Status: {status}", fontsize=12, fontweight="bold", color=color)
+        fig.text(0.06, 0.875, f"Generated {ctx['finished']}   |   wall time {ctx['wall_time_s']:.0f} s", fontsize=8.5, color="#475569")
+        if ctx.get("error"):
+            fig.text(0.06, 0.857, f"Stopped at: {str(ctx['error'])[:150]}", fontsize=8, color="#dc2626")
+
+        kpis = [("CL", coef.get("CL"), "#0891b2"), ("CD", coef.get("CD"), "#d97706"),
+                ("L/D", coef.get("L_over_D"), "#059669"), ("Lift [N]", coef.get("lift_N"), "#0891b2"),
+                ("Drag [N]", coef.get("drag_N"), "#d97706")]
+        for i, (k, v, col) in enumerate(kpis):
+            x0 = 0.06 + i * 0.178
+            fig.patches.append(matplotlib.patches.FancyBboxPatch((x0, 0.765), 0.165, 0.07, boxstyle="round,pad=0.004",
+                               transform=fig.transFigure, facecolor="#f1f5f9", edgecolor="#cbd5e1"))
+            fig.text(x0 + 0.01, 0.815, k, fontsize=8, color="#475569")
+            fig.text(x0 + 0.01, 0.778, _fmt(v, 4), fontsize=15, fontweight="bold", color=col)
+
+        rows = [
+            ["Geometry file", os.path.basename(ctx["cad_file"])],
+            ["Geometry sent to Fluent", (f"{ctx['prep'].get('geometry_mode_used')} (watertight: {ctx['prep'].get('watertight')}, "
+                                         f"open edges: {ctx['prep'].get('open_edges')}, min thickness "
+                                         f"{ctx['prep'].get('min_thickness_m', 0) * 1000:.1f} mm)") if ctx.get("prep") else "n/a"],
+            ["Original / Fluent-ready triangles", f"{ctx['prep'].get('orig_triangles', 'n/a'):,} / {ctx['prep'].get('ready_triangles', 'n/a'):,}" if ctx.get("prep") else "n/a"],
+            ["Detected unit / max dimension", f"{ctx['prep'].get('orig_unit', 'n/a')} / {ctx['prep'].get('max_dim_m', 'n/a')} m" if ctx.get("prep") else "n/a"],
+            ["Mach / velocity", f"{inp['mach']} / {atm['U_inf_ms']:.2f} m/s"],
+            ["Angle of attack / sideslip (applied)", f"{inp['aoa_deg']} deg / {inp['sideslip_deg']} deg (model rotated in tunnel)"],
+            ["Altitude (ISA)", f"{inp['altitude_m']:.0f} m"],
+            ["Static T / p / rho", f"{atm['T_inf_K']:.2f} K / {atm['p_inf_Pa']:.0f} Pa / {atm['rho_inf']:.4f} kg/m3"],
+            ["Viscosity / Reynolds (c_ref)", f"{atm['mu_inf']:.4e} Pa s / {atm['Re_c']:.3e}"],
+            ["Dynamic pressure q", f"{atm['q_inf_Pa']:.2f} Pa"],
+            ["Reference area / chord", f"{inp['ref_area_m2']} m2 / {inp['ref_chord_m']} m"],
+            ["Turbulence model / target y+", f"{inp['turbulence_model']} / {inp['target_y_plus']}"],
+            ["Surface mesh (level / min / max)", f"{ctx['mesh'].get('level', 'n/a')} / {ctx['mesh'].get('min_surface_m', 'n/a')} m / {ctx['mesh'].get('max_surface_m', 'n/a')} m"],
+            ["Cell budget (est. / limit), interior dead", f"{ctx['mesh'].get('estimated_cells', 'n/a'):,} / {ctx['mesh'].get('cell_limit', 'n/a'):,}, {ctx['mesh'].get('interior_dead', 'n/a')}" if ctx['mesh'].get('estimated_cells') else "n/a"],
+            ["Prism layers", f"{ctx['mesh'].get('prism_layers', inp['prism_layers'])} layers, {ctx['mesh'].get('prism_mode', 'n/a')}"],
+            ["Iterations run / max / converged", f"{ctx.get('result_dict', {}).get('iterations_completed', 'n/a')} / {inp['iterations']} / {ctx.get('result_dict', {}).get('converged', 'n/a')}"],
+            ["Attempts", "; ".join(f"{a['geometry']}/{a['mesh_level']}: {a['status']}" for a in ctx.get("attempts", [])) or "n/a"],
+            ["Aircraft wall zones", ", ".join(ctx.get("walls") or []) or "n/a"],
+            ["Force axes", "drag +X (flow), lift +Z, side +Y, CM nose-up +"],
+        ]
+        table(fig, [0.06, 0.36, 0.88, 0.40], rows, ["Item", "Value"], "Case setup", fs=7.8)
+
+        res_rows = [[k, _fmt(coef.get(key), 5)] for k, key in [
+            ("Lift coefficient CL", "CL"), ("Drag coefficient CD", "CD"), ("Side-force coefficient CY", "CY"),
+            ("Pitching moment coeff. CM", "CM"), ("Lift-to-drag L/D", "L_over_D"),
+            ("Lift [N]", "lift_N"), ("Drag [N]", "drag_N"), ("Side force [N]", "side_force_N"),
+            ("Pitching moment [N m]", "pitch_moment_Nm")]]
+        if APP_ESTIMATE:
+            res_rows = [r + [_fmt(APP_ESTIMATE.get(key), 5)] for r, key in zip(res_rows, ["CL", "CD", None, "CM", "L_over_D", "lift_N", "drag_N", None, None])]
+            table(fig, [0.06, 0.05, 0.88, 0.27], res_rows, ["Result", "Fluent", "AeroFlow VLM estimate"], "Aerodynamic results")
+        else:
+            table(fig, [0.06, 0.05, 0.88, 0.27], res_rows, ["Result", "Fluent"], "Aerodynamic results")
+        pdf.savefig(fig)
+        plt.close(fig)
+
+        # ---- Page 2: geometry -------------------------------------------------
+        try:
+            pts = ctx.get("aircraft_pts")
+            if pts is None:
+                pts = _load_stl_points(ctx["cad_file"])
+            fig = new_page("Geometry as meshed in Fluent (oriented, pitched to alpha)")
+            axes = [fig.add_axes([0.08, 0.56, 0.84, 0.33]), fig.add_axes([0.08, 0.31, 0.84, 0.2]), fig.add_axes([0.08, 0.05, 0.84, 0.2])]
+            scatter_view(axes[0], pts, None, 0, si, usign * pts[:, ui], f"Top view (looking along -{ax_name[ui]}), flow -> +X")
+            scatter_view(axes[1], pts, None, 0, ui, pts[:, si], "Side view, flow -> +X")
+            scatter_view(axes[2], pts, None, si, ui, -pts[:, 0], "Front view (looking downstream)")
+            pdf.savefig(fig)
+            plt.close(fig)
+        except Exception as exc:
+            ctx["notes"].append(f"Geometry page skipped: {exc}")
+
+        # ---- Page 3: convergence ------------------------------------------------
+        fig = new_page("Convergence")
+        ax1 = fig.add_axes([0.1, 0.55, 0.82, 0.33])
+        res = ctx.get("residuals")
+        if res:
+            its, series = res
+            for k, v in series.items():
+                ax1.semilogy(its, np.maximum(v, 1e-12), lw=1.2, label=k)
+            ax1.legend(fontsize=7, ncol=3)
+        else:
+            ax1.text(0.5, 0.5, "Residual history not available from this Fluent/PyFluent version", ha="center", va="center", fontsize=9, transform=ax1.transAxes)
+        ax1.set_title("Scaled residuals", fontsize=10, loc="left")
+        ax1.set_xlabel("Iteration", fontsize=8)
+        ax1.grid(alpha=0.3)
+        ax1.tick_params(labelsize=7)
+        ax2 = fig.add_axes([0.1, 0.1, 0.82, 0.33])
+        hist = ctx["history"]
+        if hist:
+            q, S = atm["q_inf_Pa"], inp["ref_area_m2"]
+            it = [h[0] for h in hist]
+            cl = [h[1].get("aeroflow_fup", np.nan) / (q * S) for h in hist]
+            cd = [h[1].get("aeroflow_fx", np.nan) / (q * S) for h in hist]
+            ax2.plot(it, cl, "o-", color="#0891b2", label="CL")
+            ax2b = ax2.twinx()
+            ax2b.plot(it, cd, "s-", color="#d97706", label="CD")
+            ax2.set_ylabel("CL", color="#0891b2", fontsize=8)
+            ax2b.set_ylabel("CD", color="#d97706", fontsize=8)
+            ax2b.tick_params(labelsize=7)
+        else:
+            ax2.text(0.5, 0.5, "Force history not available (see notes)", ha="center", va="center", fontsize=9, transform=ax2.transAxes)
+        ax2.set_title("Force-coefficient history", fontsize=10, loc="left")
+        ax2.set_xlabel("Iteration", fontsize=8)
+        ax2.grid(alpha=0.3)
+        ax2.tick_params(labelsize=7)
+        pdf.savefig(fig)
+        plt.close(fig)
+
+        # ---- Page 4: surface pressure & skin friction ------------------------------
+        cols = ctx.get("surface")
+        fig = new_page("Surface pressure (Cp) and skin friction (Cf)")
+        if cols and _col(cols, "x-coord") is not None:
+            P = np.column_stack([_col(cols, "x-coord"), _col(cols, "y-coord"), _col(cols, "z-coord")])
+            cp, cf = _col(cols, "pressure-coef"), _col(cols, "skin-friction")
+            ok = np.all(np.isfinite(P), axis=1)
+            P = P[ok]
+            cp = cp[ok] if cp is not None else None
+            cf = cf[ok] if cf is not None else None
+            lo, hi = (np.nanpercentile(cp, 2), np.nanpercentile(cp, 99.5)) if cp is not None else (None, None)
+            a = fig.add_axes([0.08, 0.66, 0.84, 0.24])
+            scatter_view(a, P, cp, 0, si, usign * P[:, ui], "Cp, upper surface", "turbo", "Cp", lo, hi)
+            a = fig.add_axes([0.08, 0.37, 0.84, 0.24])
+            scatter_view(a, P, cp, 0, si, -usign * P[:, ui], "Cp, lower surface", "turbo", "Cp", lo, hi)
+            if cf is not None:
+                a = fig.add_axes([0.08, 0.06, 0.84, 0.24])
+                scatter_view(a, P, cf, 0, si, usign * P[:, ui], "Cf (skin friction), upper surface", "viridis", "Cf",
+                             0, np.nanpercentile(cf, 99))
+        else:
+            fig.text(0.5, 0.6, "Surface Cp / Cf data could not be exported from Fluent.\nSee the notes page for the reason.",
+                     ha="center", fontsize=10, color="#475569")
+        pdf.savefig(fig)
+        plt.close(fig)
+
+        # ---- Page 5: notes & raw data ---------------------------------------------
+        fig = new_page("Notes and raw results")
+        notes = [
+            "Freestream is along +X (velocity inlet at the -X face). The aircraft is rotated so its nose points to -X",
+            "and up is +Z, then pitched nose-up by alpha and yawed by beta, so lift = +Z force, drag = +X force.",
+            "Forces are integrated over the aircraft wall zones; CM is about the model centre, nose-up positive.",
+            "Convergence: CL and CD changing < 0.5 % over the last 80 iterations (checked every 20, after 100).",
+        ] + [f"- {n}" for n in ctx["notes"][:30]]
+        y = 0.89
+        for line in notes:
+            fig.text(0.06, y, line[:120], fontsize=7.5, family="monospace", color="#334155")
+            y -= 0.017
+        raw = json.dumps({k: v for k, v in ctx.get("result_dict", {}).items()}, indent=1, default=str)
+        y -= 0.02
+        fig.text(0.06, y, "Returned result:", fontsize=9, fontweight="bold")
+        y -= 0.02
+        for line in raw.splitlines()[:40]:
+            fig.text(0.06, y, line[:110], fontsize=7, family="monospace", color="#0f172a")
+            y -= 0.0145
+        pdf.savefig(fig)
+        plt.close(fig)
+        d = pdf.infodict()
+        d["Title"] = f"AeroFlow CFD Report - {os.path.basename(ctx['cad_file'])}"
+        d["Author"] = "AeroFlow MCP"
+
+
+def _finish_report(ctx, result):
+    """Builds the PDF; never raises. Returns the path or an error string."""
+    try:
+        ctx["finished"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ctx["wall_time_s"] = time.time() - ctx["t0"]
+        ctx["result_dict"] = result
+        pdf_path = os.path.splitext(ctx["cad_file"])[0] + "_AeroFlow_Report.pdf"
+        _write_pdf_report(pdf_path, ctx)
+        print(f"[AeroFlow MCP] PDF report written: {pdf_path}")
+        return pdf_path
+    except Exception as exc:
+        print(f"[AeroFlow MCP] PDF report failed: {exc}")
+        return f"PDF report failed: {exc}"
+
+
+def _mark_aircraft_interior_dead(wtm, notes):
+    """
+    The aircraft surface encloses its own (hollow) volume, which Fluent would otherwise mesh as a
+    second fluid region. Re-run 'Update Regions' with that region set to 'dead' (not meshed).
+    """
+    task = wtm.TaskObject["Update Regions"]
+    try:
+        state = task.Arguments.get_state() or {}
+    except Exception:
+        state = {}
+    names = list(state.get("OldRegionNameList") or [])
+    types = list(state.get("OldRegionTypeList") or [])
+    guessed = False
+    if not names or len(names) != len(types):
+        names, types, guessed = ["origin-symmetry_tunnel", "origin-wall_aircraft"], ["fluid", "fluid"], True
+    new_types = ["dead" if "aircraft" in n.lower() else t for n, t in zip(names, types)]
+    if "dead" not in new_types:
+        notes.append(f"No aircraft-interior region found among {names}; interior may be meshed.")
+        return False
+    try:
+        task.Arguments.set_state({"OldRegionNameList": names, "OldRegionTypeList": types,
+                                  "RegionNameList": names, "RegionTypeList": new_types})
+        task.Execute()
+        msg = f"Aircraft interior region set to 'dead' ({'guessed' if guessed else 'detected'} names: {names})."
+        notes.append(msg)
+        print(f"[AeroFlow MCP] {msg}")
+        return True
+    except Exception as exc:
+        notes.append(f"Could not set aircraft interior to 'dead' ({exc}); interior will be meshed.")
+        print(f"[AeroFlow MCP] Interior region not skipped ({' '.join(str(exc).split())[:120]}); continuing.")
+        try:
+            task.Arguments.set_state(state)
+            task.Execute()
+        except Exception:
+            pass
+        return False
+
+
+def _tri_area(tris):
+    return float(0.5 * np.linalg.norm(np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0]), axis=1).sum())
+
+
+def _surface_size(area, mesh_level, p):
+    """Surface cell size + target face count from a cell budget (student licence: ~1M cells)."""
+    target_faces = {"coarse": 20000, "medium": 35000, "fine": 60000}.get(mesh_level, 35000)
+    if p["max_cells"] > 2000000:
+        target_faces = int(target_faces * min(4.0, p["max_cells"] / 1000000.0))
+    budget = 0.85 * p["max_cells"]
+    target_faces = int(min(target_faces, max(8000, (budget - 150000) / (p["prism_layers"] + 4))))
+    h = math.sqrt(area / (0.433 * target_faces))
+    return round(max(h, p["ref_chord_m"] / 150.0, 2e-4), 5), target_faces
+
+
+def _stl_area_m2(path):
+    with open(path, "rb") as f:
+        header = f.read(84)
+        n_tris = struct.unpack("<I", header[80:84])[0]
+        raw = np.fromfile(f, dtype=np.dtype([("normal", "<f4", (3,)), ("v", "<f4", (3, 3)), ("attr", "<u2")]), count=n_tris)
+    v = raw["v"].astype(np.float64)
+    ext = float((v.reshape(-1, 3).max(axis=0) - v.reshape(-1, 3).min(axis=0)).max())
+    scale = 0.001 if ext > 300 else (0.01 if ext > 90 else 1.0)
+    return _tri_area(v * scale)
+
+
+def _mesh_budget(prep, mesh_level, p):
+    min_surf, target_faces = _surface_size(_tri_area(prep["_aircraft_tris"]), mesh_level, p)
+    core_cells = 150000
+    budget = 0.85 * p["max_cells"]
+    layers = p["prism_layers"]
+    est = target_faces * (layers + 4) + core_cells
+    if est > budget:
+        layers = max(3, int((budget - core_cells) / target_faces) - 4)
+        est = target_faces * (layers + 4) + core_cells
+    return min_surf, layers, target_faces, est, None
+
+
+def _run_fluent_case(prep, mesh_level, p, ctx):
+    """One complete meshing + solve attempt. Never raises; returns a result dict."""
+    max_dim_m = prep["max_dim_m"]
+    notes = ctx["notes"]
+    atm = ctx["atmosphere"]
+    min_surf, layers, target_faces, est_cells, wet_area = _mesh_budget(prep, mesh_level, p)
+    legacy = prep["geometry_mode_used"] == "legacy"
+    if legacy:  # exactly the settings of the original working script
+        min_surf, layers = round(max_dim_m * 0.025, 4), min(5, p["prism_layers"])
+    elif prep.get("min_thickness_m", 0) > 0:
+        # never mesh coarser than the guaranteed thickness of thin parts
+        min_surf = round(min(min_surf, prep["min_thickness_m"]), 5)
+    max_surf = round(max_dim_m * 0.35, 4)
+    curv_angle = 18.0 if legacy else {"coarse": 24.0, "medium": 18.0, "fine": 14.0}.get(mesh_level, 18.0)
+    ctx["mesh"] = {"level": mesh_level, "min_surface_m": min_surf, "max_surface_m": max_surf,
+                   "curvature_angle_deg": curv_angle, "first_layer_m": atm["first_layer_m"],
+                   "prism_layers": layers, "prism_mode": "n/a", "target_aircraft_faces": target_faces,
+                   "estimated_cells": est_cells, "cell_limit": p["max_cells"], "interior_dead": False}
+    if legacy:
+        print(f"[AeroFlow MCP] Mesh: original working-script settings (min size {min_surf * 1000:.1f} mm, {layers} prism layers)")
+    else:
+        print(f"[AeroFlow MCP] Mesh budget: ~{target_faces:,} aircraft faces, {layers} prism layers, "
+              f"~{est_cells:,} cells (limit {p['max_cells']:,}), min size {min_surf * 1000:.1f} mm")
+    ctx["history"] = []
+    ctx["walls"] = []
+    ctx["residuals"] = None
+    ctx["surface"] = None
+    base = {
+        "prepared_stl": prep["out_stl"],
+        "original_triangles": prep["orig_triangles"],
+        "student_safe_triangles": prep["ready_triangles"],
+        "geometry_mode_used": prep["geometry_mode_used"],
+        "mesh_level": mesh_level,
+        "min_surface_size_m": min_surf,
+        "first_layer_height_m": float(f"{atm['first_layer_m']:.4e}"),
+        "estimated_cells": est_cells,
+        "wingspan_m": max_dim_m
+    }
+
+    meshing, solver, stage = None, None, "launch"
+    try:
+        for launch_try in range(3):
+            try:
+                print(f"[AeroFlow MCP] Launching headless Ansys Fluent on {p['cpu_cores']} cores...")
+                meshing = pyfluent.launch_fluent(
+                    mode="meshing",
+                    precision="double",
+                    processor_count=p["cpu_cores"],
+                    ui_mode="no_gui"
+                )
+                break
+            except Exception as exc:
+                if launch_try == 2:
+                    raise
+                print(f"[AeroFlow MCP] Fluent launch failed ({str(exc).splitlines()[0][:100]}); waiting 20 s and retrying...")
+                time.sleep(20)
+        stage = "meshing"
         wtm = meshing.workflow
         wtm.InitializeWorkflow(WorkflowType="Watertight Geometry")
 
@@ -1709,15 +2638,13 @@ def run_automated_external_aero_cfd(
         wtm.TaskObject["Add Local Sizing"].Arguments.set_state({"AddChild": "no"})
         wtm.TaskObject["Add Local Sizing"].Execute()
 
-        min_surf = round(max_dim_m * 0.025, 4)
-        max_surf = round(max_dim_m * 0.35, 4)
-        print(f"[AeroFlow MCP] Generating Surface Mesh (Min={min_surf} m, Max={max_surf} m)...")
+        print(f"[AeroFlow MCP] Generating Surface Mesh ({mesh_level}: Min={min_surf} m, Max={max_surf} m)...")
         wtm.TaskObject["Generate the Surface Mesh"].Arguments.set_state({
             "CFDSurfaceMeshControls": {
                 "MinSize": min_surf,
                 "MaxSize": max_surf,
                 "SizeFunctions": "Curvature",
-                "CurvatureNormalAngle": 18.0
+                "CurvatureNormalAngle": curv_angle
             }
         })
         wtm.TaskObject["Generate the Surface Mesh"].Execute()
@@ -1728,13 +2655,30 @@ def run_automated_external_aero_cfd(
         wtm.TaskObject["Describe Geometry"].Execute()
         wtm.TaskObject["Update Boundaries"].Execute()
         wtm.TaskObject["Update Regions"].Execute()
+        ctx["mesh"]["interior_dead"] = _mark_aircraft_interior_dead(wtm, notes)
 
-        wtm.TaskObject["Add Boundary Layers"].Arguments.set_state({
-            "LocalPrismPreferences": {"Continuous": "Smooth Transition"},
-            "NumberOfLayers": prism_layers,
-            "TransitionRatio": 0.272
-        })
-        wtm.TaskObject["Add Boundary Layers"].Execute()
+        bl = wtm.TaskObject["Add Boundary Layers"]
+        try:
+            if legacy:
+                raise RuntimeError("legacy mode uses the original smooth-transition prisms")
+            bl.Arguments.set_state({
+                "LocalPrismPreferences": {"Continuous": "Smooth Transition"},
+                "NumberOfLayers": layers,
+                "OffsetMethodType": "uniform",
+                "FirstHeight": atm["first_layer_m"],
+                "Rate": 1.25
+            })
+            bl.Execute()
+            ctx["mesh"]["prism_mode"] = f"uniform, first height {atm['first_layer_m']:.3e} m, growth 1.25"
+        except Exception as exc:
+            notes.append(f"First-layer-height prisms not accepted ({exc}); used smooth-transition prisms.")
+            bl.Arguments.set_state({
+                "LocalPrismPreferences": {"Continuous": "Smooth Transition"},
+                "NumberOfLayers": layers,
+                "TransitionRatio": 0.272
+            })
+            bl.Execute()
+            ctx["mesh"]["prism_mode"] = "smooth transition (ratio 0.272)"
 
         print("[AeroFlow MCP] Generating Poly-Hexcore Volume Mesh...")
         wtm.TaskObject["Generate the Volume Mesh"].Arguments.set_state({
@@ -1743,53 +2687,249 @@ def run_automated_external_aero_cfd(
         wtm.TaskObject["Generate the Volume Mesh"].Execute()
 
         print("[AeroFlow MCP] Switching to Fluent Solver Mode...")
+        stage = "switch_to_solver"
         solver = meshing.switch_to_solver()
+        stage = "solver_setup"
+
+        try:
+            visc = solver.setup.models.viscous
+            tm = p["turbulence_model"].lower()
+            if "spalart" in tm:
+                visc.model = "spalart-allmaras"
+            elif "epsilon" in tm:
+                visc.model = "k-epsilon"
+                visc.k_epsilon_model = "realizable"
+            else:
+                visc.model = "k-omega"
+                visc.k_omega_model = "sst"
+        except Exception as exc:
+            notes.append(f"Turbulence model left at Fluent default ({exc}).")
 
         # Set air properties & Reference Values
-        solver.setup.materials.fluid["air"].density.value = rho_inf
-        solver.setup.materials.fluid["air"].viscosity.value = mu_inf
-        solver.setup.reference_values.area = ref_area_m2
-        solver.setup.reference_values.length = ref_chord_m
-        solver.setup.reference_values.velocity = U_inf
-        solver.setup.reference_values.density = rho_inf
-        solver.setup.reference_values.viscosity = mu_inf
+        solver.setup.materials.fluid["air"].density.value = atm["rho_inf"]
+        solver.setup.materials.fluid["air"].viscosity.value = atm["mu_inf"]
+        solver.setup.reference_values.area = p["ref_area_m2"]
+        solver.setup.reference_values.length = p["ref_chord_m"]
+        solver.setup.reference_values.velocity = atm["U_inf_ms"]
+        solver.setup.reference_values.density = atm["rho_inf"]
+        solver.setup.reference_values.viscosity = atm["mu_inf"]
 
-        # Set Freestream Velocity on 'velocity_inlet'
+        # Freestream along +X on 'velocity_inlet' (the aircraft itself is pitched/yawed)
         inlet_names = list(solver.setup.boundary_conditions.velocity_inlet.keys())
-        print(f"[AeroFlow MCP] Velocity inlets detected: {inlet_names}, setting V = {U_inf:.2f} m/s...")
+        print(f"[AeroFlow MCP] Velocity inlets detected: {inlet_names}, setting V = {atm['U_inf_ms']:.2f} m/s...")
         for in_name in inlet_names:
             vin = solver.setup.boundary_conditions.velocity_inlet[in_name]
-            vin.momentum.velocity_magnitude.value = U_inf
+            vin.momentum.velocity_magnitude.value = atm["U_inf_ms"]
 
-        print(f"[AeroFlow MCP] Running Hybrid Initialization & {iterations} iterations...")
+        stage = "solve"
+        print(f"[AeroFlow MCP] Running Hybrid Initialization & up to {p['iterations']} iterations...")
         solver.solution.initialization.hybrid_initialize()
-        solver.solution.run_calculation.iterate(iter_count=iterations)
+
+        force_defs = []
+        try:
+            ctx["walls"] = _aircraft_wall_zones(solver)
+            force_defs = _create_force_reports(solver, ctx["walls"], ctx["up_vec"], ctx["span_vec"], notes)
+        except Exception as exc:
+            notes.append(f"Force reports not set up: {exc}")
+
+        done, converged = 0, False
+        if force_defs:
+            q, S = atm["q_inf_Pa"], p["ref_area_m2"]
+            chunk = 20
+            while done < p["iterations"]:
+                n_it = min(chunk, p["iterations"] - done)
+                solver.solution.run_calculation.iterate(iter_count=n_it)
+                done += n_it
+                vals = _compute_reports(solver, force_defs, notes)
+                if vals:
+                    ctx["history"].append((done, vals))
+                    print(f"[AeroFlow MCP] iter {done}: CL {vals.get('aeroflow_fup', float('nan')) / (q * S):.4f}, "
+                          f"CD {vals.get('aeroflow_fx', float('nan')) / (q * S):.5f}")
+                # converged when CL and CD vary < 0.5 % over the last 4 samples (after >= 100 iterations)
+                if done >= 100 and len(ctx["history"]) >= 4:
+                    last = ctx["history"][-4:]
+                    L = [h[1].get("aeroflow_fup") for h in last]
+                    D = [h[1].get("aeroflow_fx") for h in last]
+                    if None not in L and None not in D:
+                        okL = (max(L) - min(L)) < 0.005 * max(abs(L[-1]), 0.05 * q * S)
+                        okD = (max(D) - min(D)) < 0.005 * max(abs(D[-1]), 0.005 * q * S)
+                        if okL and okD:
+                            converged = True
+                            print(f"[AeroFlow MCP] Forces converged after {done} iterations.")
+                            break
+        else:
+            solver.solution.run_calculation.iterate(iter_count=p["iterations"])
+            done = p["iterations"]
+
+        print("[AeroFlow MCP] Collecting results for the report...")
+        ctx["residuals"] = _residual_history(solver, notes)
+        if p["write_pdf_report"]:
+            ctx["surface"] = _export_surface_data(
+                solver, ctx["walls"] or ["wall_aircraft"],
+                os.path.splitext(ctx["cad_file"])[0] + "_surface_cp_cf.csv", notes)
 
         solver.exit()
-        return {
-            "status": "CONVERGED",
-            "prepared_stl": prep["out_stl"],
-            "original_triangles": prep["orig_triangles"],
-            "student_safe_triangles": prep["ready_triangles"],
-            "wingspan_m": max_dim_m,
-            "freestream_velocity_ms": round(U_inf, 2),
-            "reynolds_number": round(Re_c, 1),
-            "iterations_completed": iterations
-        }
+        status = "CONVERGED" if converged else ("MAX_ITERATIONS_REACHED" if force_defs else "COMPLETED_NO_FORCE_MONITOR")
+        result = {"status": status}
+        result.update(base)
+        result.update({
+            "freestream_velocity_ms": round(atm["U_inf_ms"], 2),
+            "reynolds_number": round(atm["Re_c"], 1),
+            "iterations_completed": done,
+            "converged": converged
+        })
+        return result
 
     except Exception as exc:
-        try:
-            meshing.exit()
-        except Exception:
-            pass
-        return {
-            "status": "WORKFLOW_STOPPED",
-            "detail": str(exc),
-            "prepared_stl": prep["out_stl"],
-            "original_triangles": prep["orig_triangles"],
-            "student_safe_triangles": prep["ready_triangles"],
-            "wingspan_m": max_dim_m
+        for session in (solver, meshing):
+            try:
+                if session is not None:
+                    session.exit()
+            except Exception:
+                pass
+        detail = f"[{stage}] " + " ".join(str(exc).split())[:300]
+        if stage == "switch_to_solver":
+            detail += " (usually the mesh exceeds the licence cell limit; retrying coarser)"
+        result = {"status": "WORKFLOW_STOPPED", "detail": detail}
+        result.update(base)
+        return result
+
+
+def run_automated_external_aero_cfd(
+    cad_file_path: str = "${P.cad}",
+    mach: float = ${P.mach},
+    aoa_deg: float = ${P.aoa},
+    sideslip_deg: float = ${P.beta},
+    altitude_m: float = ${P.alt},
+    ref_chord_m: float = ${P.chord},
+    ref_area_m2: float = ${P.area},
+    target_y_plus: float = ${P.yplus},
+    prism_layers: int = 8,
+    turbulence_model: str = "${P.turb}",
+    iterations: int = 400,
+    cpu_cores: int = 4,
+    max_cells: int = 1000000,
+    geometry_mode: str = "auto",
+    mesh_level: str = "${P.meshLevel}",
+    orientation: list = ${P.orient},
+    write_pdf_report: bool = True
+) -> dict:
+    """
+    Orients the aircraft (nose -X, up +Z), pitches it to aoa_deg and yaws it to sideslip_deg,
+    wraps it in a wind tunnel, meshes (surface size from the chord, first-layer height from
+    target_y_plus) and solves in headless Ansys Fluent until CL/CD settle (max 'iterations').
+    Mesh size is chosen to fit max_cells (1,000,000 = Ansys Student limit; raise it on a full licence).
+    Retries automatically with a coarser mesh / rebuilt geometry if meshing fails.
+    Returns CL, CD, L/D, lift and drag in N, and writes a PDF report next to the STL.
+    """
+    abs_path = os.path.abspath(cad_file_path)
+    if not os.path.exists(abs_path):
+        return {"status": "FILE_NOT_FOUND", "error": f"File not found: {abs_path}"}
+
+    T0, P0, L, R, g0 = 288.15, 101325.0, 0.0065, 287.058, 9.80665
+    T_inf = T0 - L * min(altitude_m, 11000.0)
+    p_inf = P0 * (T_inf / T0) ** (g0 / (L * R))
+    if altitude_m > 11000.0:
+        p_inf *= math.exp(-g0 * (altitude_m - 11000.0) / (R * T_inf))
+    rho_inf = p_inf / (R * T_inf)
+    a_inf = math.sqrt(1.4 * R * T_inf)
+    U_inf = max(mach * a_inf, 1.0)
+    mu_inf = (1.458e-6 * (T_inf ** 1.5)) / (T_inf + 110.4)
+    Re_c = (rho_inf * U_inf * max(ref_chord_m, 0.05)) / mu_inf
+    cf_bl = (2.0 * math.log10(max(Re_c, 5e4)) - 0.65) ** -2.3
+    u_tau = U_inf * math.sqrt(cf_bl / 2.0)
+    first_layer_m = target_y_plus * mu_inf / (rho_inf * u_tau)
+
+    up_vec = np.array([0.0, 0.0, 1.0])
+    span_vec = np.cross(up_vec, [1.0, 0.0, 0.0])
+    report_ctx = {
+        "t0": time.time(), "status": "RUNNING", "error": None, "cad_file": abs_path, "prep": None,
+        "up_vec": up_vec, "span_vec": span_vec, "walls": [], "history": [], "notes": [],
+        "residuals": None, "surface": None, "coefficients": {}, "attempts": [], "mesh": {},
+        "aircraft_pts": None,
+        "inputs": {
+            "mach": mach, "aoa_deg": aoa_deg, "sideslip_deg": sideslip_deg, "altitude_m": altitude_m,
+            "ref_chord_m": ref_chord_m, "ref_area_m2": ref_area_m2, "target_y_plus": target_y_plus,
+            "prism_layers": prism_layers, "turbulence_model": turbulence_model, "iterations": iterations,
+            "cpu_cores": cpu_cores, "geometry_mode": geometry_mode, "mesh_level": mesh_level
+        },
+        "atmosphere": {
+            "T_inf_K": T_inf, "p_inf_Pa": p_inf, "rho_inf": rho_inf, "a_inf_ms": a_inf, "U_inf_ms": U_inf,
+            "mu_inf": mu_inf, "Re_c": Re_c, "q_inf_Pa": 0.5 * rho_inf * U_inf ** 2, "first_layer_m": first_layer_m
         }
+    }
+    if mach > 0.3:
+        report_ctx["notes"].append(f"Mach {mach} > 0.3 but the case uses constant density; expect compressibility error.")
+    if target_y_plus < 5 and prism_layers < 15:
+        report_ctx["notes"].append(f"y+ = {target_y_plus} usually needs ~20 prism layers; consider y+ = 30 with wall functions.")
+
+    params = {"ref_chord_m": ref_chord_m, "ref_area_m2": ref_area_m2, "prism_layers": prism_layers,
+              "turbulence_model": turbulence_model, "iterations": iterations, "cpu_cores": cpu_cores,
+              "write_pdf_report": write_pdf_report, "max_cells": max_cells}
+
+    levels = ["coarse", "medium", "fine"]
+    lvl = mesh_level if mesh_level in levels else "medium"
+    coarser = levels[max(0, levels.index(lvl) - 1)]
+    plan = [(geometry_mode, lvl), (geometry_mode, coarser), ("rebuild", "coarse"), ("legacy", "legacy")]
+    # On a student licence the cells are too coarse to resolve a sharp trailing edge, so 'auto'
+    # uses the thickness-controlled rebuild; with a big cell budget a watertight STL is used as-is.
+    allow_original = max_cells > 2000000
+    area_est = _stl_area_m2(abs_path)
+
+    preps, tried, result = {}, set(), None
+    for geo, level in plan:
+        min_surf_est, _ = _surface_size(area_est, level if level != "legacy" else "coarse", params)
+        thickness = round(1.1 * min_surf_est, 5)
+        gap = round(2.0 * min_surf_est + 1.6 * thickness, 5)  # gaps narrower than this would end up < ~2 cells after thickening
+        cache_key = (geo, level)
+        if cache_key in preps:
+            prep = preps[cache_key]
+        else:
+            print(f"[AeroFlow MCP] Preparing {os.path.basename(abs_path)} (geometry mode '{geo}', "
+                  f"alpha {aoa_deg} deg, beta {sideslip_deg} deg) + 3-zone wind tunnel...")
+            prep = prepare_student_safe_external_stl(abs_path, geometry_mode=geo, orientation=orientation,
+                                                     aoa_deg=aoa_deg, sideslip_deg=sideslip_deg,
+                                                     min_thickness_m=thickness, allow_original=allow_original,
+                                                     close_gap_m=gap)
+            preps[cache_key] = prep
+            print(f"[AeroFlow MCP] STL ready: {prep['ready_triangles']:,} tris, geometry '{prep['geometry_mode_used']}' "
+                  f"(watertight: {prep['watertight']}, open edges: {prep['open_edges']}"
+                  + (f", parts thinner than {prep['min_thickness_m'] * 1000:.1f} mm thickened, gaps < {prep['close_gap_m'] * 1000:.0f} mm bridged)"
+                     if prep["min_thickness_m"] else ")"))
+            if prep["geometry_mode_used"] == "legacy":
+                print("[AeroFlow MCP] Using the original inflated reconstruction as a last resort: it meshes reliably, "
+                      "but expect CD to read high.")
+        key = (prep["geometry_mode_used"], level)
+        if key in tried:
+            continue
+        if tried:
+            time.sleep(15)  # let the previous Fluent session release its ports
+        tried.add(key)
+        report_ctx["prep"] = {k: v for k, v in prep.items() if not k.startswith("_")}
+        tris = prep["_aircraft_tris"]
+        cent = tris.mean(axis=1)
+        if len(cent) > 120000:
+            cent = cent[np.random.default_rng(0).choice(len(cent), 120000, replace=False)]
+        report_ctx["aircraft_pts"] = cent
+        result = _run_fluent_case(prep, level, params, report_ctx)
+        if prep["geometry_mode_used"] == "legacy":
+            report_ctx["notes"].append("Result uses the LEGACY inflated geometry (all gaps/thin edges merged): "
+                                       "trust trends, not absolute CD.")
+        report_ctx["attempts"].append({"geometry": prep["geometry_mode_used"], "mesh_level": level,
+                                       "status": result["status"], "detail": result.get("detail", "")[:160]})
+        if result["status"] != "WORKFLOW_STOPPED":
+            break
+        print(f"[AeroFlow MCP] Attempt failed ({result.get('detail', '')[:120]}); retrying...")
+
+    report_ctx["coefficients"] = _final_coefficients(report_ctx)
+    result.update(report_ctx["coefficients"])
+    if len(report_ctx["attempts"]) > 1:
+        result["attempts"] = report_ctx["attempts"]
+    if write_pdf_report:
+        report_ctx["status"] = result["status"]
+        report_ctx["error"] = result.get("detail")
+        result["pdf_report"] = _finish_report(report_ctx, result)
+    return result
 
 
 mcp.tool()(run_automated_external_aero_cfd)
@@ -1799,7 +2939,7 @@ if __name__ == "__main__":
 `;
 }
 
-const PIP_COMMAND = 'pip install ansys-fluent-core mcp numpy';
+const PIP_COMMAND = 'pip install ansys-fluent-core mcp numpy matplotlib';
 
 // Terminal command that imports the generated server and runs one case
 function buildRunCommand(cadFileName) {
@@ -1962,6 +3102,132 @@ function buildStandalonePDFBlob(pageDataUrls) {
   for (let i = 1; i < totalObjs; i++) pushStr(`${String(xrefOffsets[i]).padStart(10, '0')} 00000 n \n`);
   pushStr(`trailer\n<< /Size ${totalObjs} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`);
   return new Blob(chunks, { type: 'application/pdf' });
+}
+
+// ---------------------------------------------------------------------------
+// 3B. ENVELOPE AUDIT PDF (2 pages: scorecard + sweep charts)
+// ---------------------------------------------------------------------------
+function drawAuditChart(ctx, x, y, w, h, o) {
+  ctx.fillStyle = '#0b1120'; ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = '#1e293b'; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, h);
+  ctx.fillStyle = '#e2e8f0'; ctx.font = 'bold 15px Segoe UI, sans-serif'; ctx.fillText(o.title, x + 16, y + 26);
+  const pl = x + 64, pr = x + w - 20, pt = y + 44, pb = y + h - 44;
+  const all = o.series.flatMap((s) => s.ys.filter(Number.isFinite));
+  let lo = Math.min(...all), hi = Math.max(...all);
+  if (o.yMin !== undefined) lo = Math.min(lo, o.yMin);
+  if (hi - lo < 1e-9) { hi += 1; lo -= 1; }
+  const padY = 0.08 * (hi - lo); lo -= padY; hi += padY;
+  const x0 = o.xs[0], x1 = o.xs[o.xs.length - 1];
+  const X = (v) => pl + ((v - x0) / (x1 - x0)) * (pr - pl);
+  const Y = (v) => pb - ((v - lo) / (hi - lo)) * (pb - pt);
+  ctx.font = '12px Consolas, monospace'; ctx.lineWidth = 1;
+  for (let g = 0; g <= 4; g++) {
+    const v = lo + (g / 4) * (hi - lo), yy = Y(v);
+    ctx.strokeStyle = '#1e293b'; ctx.beginPath(); ctx.moveTo(pl, yy); ctx.lineTo(pr, yy); ctx.stroke();
+    ctx.fillStyle = '#64748b'; ctx.fillText(Math.abs(v) < 1 ? v.toFixed(3) : v.toFixed(1), x + 6, yy + 4);
+  }
+  ctx.fillStyle = '#64748b';
+  ctx.fillText(`${x0}`, pl - 6, pb + 18); ctx.fillText(`${x1}`, pr - 24, pb + 18);
+  ctx.fillText(o.xLabel, (pl + pr) / 2 - 20, pb + 34);
+  if (lo < 0 && hi > 0) { ctx.strokeStyle = '#475569'; ctx.beginPath(); ctx.moveTo(pl, Y(0)); ctx.lineTo(pr, Y(0)); ctx.stroke(); }
+  o.series.forEach((s, si) => {
+    ctx.strokeStyle = s.color; ctx.lineWidth = 2.5; ctx.beginPath();
+    let started = false;
+    o.xs.forEach((xv, i) => { const yv = s.ys[i]; if (!Number.isFinite(yv)) return; if (!started) { ctx.moveTo(X(xv), Y(yv)); started = true; } else ctx.lineTo(X(xv), Y(yv)); });
+    ctx.stroke();
+    ctx.fillStyle = s.color; ctx.fillRect(pr - 150, pt + 6 + si * 18, 12, 4);
+    ctx.fillStyle = '#cbd5e1'; ctx.fillText(s.label, pr - 132, pt + 12 + si * 18);
+  });
+  (o.markers || []).forEach((m, mi) => {
+    if (!Number.isFinite(m.x) || m.x < x0 || m.x > x1) return;
+    ctx.strokeStyle = m.color; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(X(m.x), pt); ctx.lineTo(X(m.x), pb); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = m.color; ctx.font = 'bold 12px Consolas, monospace';
+    ctx.fillText(m.label, Math.min(pr - 140, X(m.x) + 6), pt + 14 + mi * 16);
+    ctx.font = '12px Consolas, monospace';
+  });
+}
+
+function wrapText(ctx, text, x, y, maxW, lineH) {
+  const words = String(text).split(' ');
+  let line = '', yy = y;
+  words.forEach((w) => {
+    const t = line ? `${line} ${w}` : w;
+    if (ctx.measureText(t).width > maxW && line) { ctx.fillText(line, x, yy); line = w; yy += lineH; } else line = t;
+  });
+  if (line) ctx.fillText(line, x, yy);
+  return yy + lineH;
+}
+
+function buildAuditPdf(audit, meta) {
+  const W = 1224, H = 1584;
+  const page = () => { const c = document.createElement('canvas'); c.width = W; c.height = H; const x = c.getContext('2d'); x.fillStyle = '#070b14'; x.fillRect(0, 0, W, H); return [c, x]; };
+  const [p1, c1] = page();
+  c1.fillStyle = '#0f172a'; c1.fillRect(0, 0, W, 118);
+  c1.fillStyle = audit.overall ? '#10b981' : '#f43f5e'; c1.fillRect(0, 115, W, 4);
+  c1.fillStyle = '#f8fafc'; c1.font = 'bold 30px Segoe UI, sans-serif';
+  c1.fillText('AEROFLOW ENVELOPE AUDIT — SCORECARD', 48, 56);
+  c1.fillStyle = '#38bdf8'; c1.font = '16px Consolas, monospace';
+  c1.fillText(`Model: ${meta.fileName}  |  ${meta.generatedAt}`, 48, 90);
+
+  c1.fillStyle = audit.overall ? 'rgba(16,185,129,0.15)' : 'rgba(244,63,94,0.15)'; c1.fillRect(48, 146, 1128, 92);
+  c1.strokeStyle = audit.overall ? '#10b981' : '#f43f5e'; c1.lineWidth = 2; c1.strokeRect(48, 146, 1128, 92);
+  c1.fillStyle = audit.overall ? '#34d399' : '#fb7185'; c1.font = 'bold 34px Segoe UI, sans-serif';
+  c1.fillText(`${audit.overall ? 'ALL CHECKS PASSED' : 'ATTENTION REQUIRED'}  ·  ${audit.passed}/${audit.total}`, 72, 196);
+  const cd = audit.condition;
+  c1.fillStyle = '#cbd5e1'; c1.font = '15px Consolas, monospace';
+  c1.fillText(`Operating point: M ${cd.mach.toFixed(2)} · α ${cd.aoa.toFixed(1)}° · ${Math.round(cd.altitude).toLocaleString()} m · V ${cd.V.toFixed(1)} m/s · CL ${cd.CL.toFixed(3)} · CG ${cd.cgPctMac.toFixed(1)}% MAC`, 72, 224);
+
+  if (meta.snapshotImg) {
+    const im = meta.snapshotImg, ar = im.width / im.height;
+    let w = 1128, h = w / ar; if (h > 300) { h = 300; w = h * ar; }
+    c1.fillStyle = '#1d2433'; c1.fillRect(48, 258, 1128, 300);
+    c1.drawImage(im, 48 + (1128 - w) / 2, 258, w, h);
+  }
+  let y = meta.snapshotImg ? 584 : 270;
+  audit.results.forEach((r, i) => {
+    const boxH = 30 + 22 * (r.details.length + 2);
+    c1.fillStyle = i % 2 ? '#0b1120' : '#0f172a'; c1.fillRect(48, y, 1128, boxH);
+    c1.strokeStyle = '#1e293b'; c1.lineWidth = 1; c1.strokeRect(48, y, 1128, boxH);
+    c1.fillStyle = r.pass ? '#10b981' : '#f43f5e'; c1.fillRect(48, y, 8, boxH);
+    c1.fillStyle = r.pass ? '#34d399' : '#fb7185'; c1.font = 'bold 18px Consolas, monospace';
+    c1.fillText(r.pass ? 'PASS' : 'FAIL', 1080, y + 30);
+    c1.fillStyle = '#f8fafc'; c1.font = 'bold 18px Segoe UI, sans-serif';
+    c1.fillText(`${i + 1}. ${r.title}`, 72, y + 30);
+    c1.fillStyle = '#38bdf8'; c1.font = 'bold 15px Consolas, monospace'; c1.fillText(r.value, 72, y + 56);
+    c1.fillStyle = '#94a3b8'; c1.font = '14px Consolas, monospace'; c1.fillText(`Criterion: ${r.criterion}`, 72, y + 78);
+    c1.fillStyle = '#cbd5e1'; c1.font = '14px Segoe UI, sans-serif';
+    r.details.forEach((d, k) => c1.fillText(`• ${d}`, 84, y + 100 + k * 22));
+    y += boxH + 10;
+  });
+  c1.fillStyle = '#64748b'; c1.font = '13px Consolas, monospace';
+  wrapText(c1, 'Preliminary design screening from the AeroFlow vortex-lattice + empirical model. Not a certification or airworthiness finding; confirm critical items with CFD, wind-tunnel or flight test.', 48, H - 52, 1128, 18);
+
+  const [p2, c2] = page();
+  c2.fillStyle = '#0f172a'; c2.fillRect(0, 0, W, 96);
+  c2.fillStyle = '#06b6d4'; c2.fillRect(0, 93, W, 3);
+  c2.fillStyle = '#f8fafc'; c2.font = 'bold 26px Segoe UI, sans-serif';
+  c2.fillText('AUDIT SWEEPS', 48, 58);
+  const sw = audit.sweep, A = sw.map((p) => +p.a.toFixed(2));
+  const [r1, r2, r3, , r5] = audit.results;
+  drawAuditChart(c2, 48, 120, 552, 340, { title: '1. L/D vs α', xs: A, xLabel: 'α [deg]', series: [{ ys: sw.map((p) => p.LD), color: '#10b981', label: 'L/D' }],
+    markers: [{ x: r1.data.best.a, label: `max ${r1.data.best.LD.toFixed(1)}`, color: '#f59e0b' }, { x: cd.aoa, label: 'operating', color: '#38bdf8' }] });
+  drawAuditChart(c2, 624, 120, 552, 340, { title: '2. CL vs α', xs: A, xLabel: 'α [deg]', series: [{ ys: sw.map((p) => p.CL), color: '#22d3ee', label: 'CL' }],
+    markers: [{ x: r2.data.peak.a, label: `CLmax ${r2.data.peak.CL.toFixed(2)}`, color: '#f43f5e' }, { x: cd.aoa, label: 'operating', color: '#38bdf8' }] });
+  const ms = r3.data.msweep;
+  drawAuditChart(c2, 48, 484, 1128, 340, { title: '3. Wave drag vs Mach (at operating α)', xs: ms.map((p) => +p.M.toFixed(2)), xLabel: 'Mach', yMin: 0,
+    series: [{ ys: ms.map((p) => p.CDw), color: '#f43f5e', label: 'CD wave' }, { ys: ms.map((p) => p.CD), color: '#fbbf24', label: 'CD total' }],
+    markers: [{ x: r3.data.Mcr, label: 'M_cr', color: '#f59e0b' }, { x: r3.data.Mdd, label: 'M_dd', color: '#f43f5e' }, { x: cd.mach, label: 'operating', color: '#38bdf8' }] });
+  const tp = r5.data.trimPts;
+  drawAuditChart(c2, 48, 848, 1128, 340, { title: `5. Pitching moment about the CG (${cd.cgPctMac.toFixed(1)}% MAC) vs α`, xs: tp.map((p) => +p.a.toFixed(2)), xLabel: 'α [deg]',
+    series: [{ ys: tp.map((p) => p.CMcg), color: '#c084fc', label: 'CM about CG' }],
+    markers: r5.data.trim ? [{ x: r5.data.trim.a, label: 'trim', color: '#10b981' }] : [] });
+  c2.fillStyle = '#e2e8f0'; c2.font = 'bold 18px Segoe UI, sans-serif'; c2.fillText('Criteria used', 48, 1230);
+  c2.fillStyle = '#cbd5e1'; c2.font = '14px Consolas, monospace';
+  audit.results.forEach((r, i) => c2.fillText(`${i + 1}. ${r.title}: ${r.criterion}`, 48, 1260 + i * 24));
+  c2.fillStyle = '#64748b'; c2.font = '13px Consolas, monospace';
+  c2.fillText('Negative CM slope (CM falling as α rises) = statically stable. Directional check (4) is a side-area heuristic.', 48, H - 52);
+  return buildStandalonePDFBlob([p1.toDataURL('image/jpeg', 0.92), p2.toDataURL('image/jpeg', 0.92)]);
 }
 
 // ============================================================================
@@ -2243,7 +3509,7 @@ export default function App() {
   const [aoa, setAoa] = useState(4.0);
   const [sideslip, setSideslip] = useState(0.0);
   const [altitude, setAltitude] = useState(1000);
-  const [targetYPlus, setTargetYPlus] = useState(1.0);
+  const [targetYPlus, setTargetYPlus] = useState(30.0);
   const [prismLayers] = useState(18);
   const [meshDensity, setMeshDensity] = useState('fine');
   const [turbulence, setTurbulence] = useState('k-omega-sst');
@@ -2271,9 +3537,16 @@ export default function App() {
   const [reportSnapshots, setReportSnapshots] = useState(null);
   const [chatInput, setChatInput] = useState('');
   const [agentMessages, setAgentMessages] = useState([
-    { role: 'assistant', text: 'AeroFlow ready. Upload your aircraft (STL, OBJ or PLY), then describe a flight condition in plain English or use the sliders. Every visualization is computed from your mesh: surface Cp, streamlines, tip vortices and the lift/drag distribution.', time: new Date().toLocaleTimeString() }
+    { role: 'assistant', text: 'AeroFlow ready. Upload your aircraft (STL, OBJ or PLY), then describe a flight condition in plain English or use the sliders. Every visualization is computed from your mesh: surface Cp, streamlines, tip vortices and the lift/drag distribution. For a pass/fail check of the whole flight envelope, press Run Full Envelope Audit (above, or in the top bar) or just type "audit".', time: new Date().toLocaleTimeString() }
   ]);
   const [rpcHistory, setRpcHistory] = useState([]);
+  const [auditCg, setAuditCg] = useState('15');
+  const [auditState, setAuditState] = useState({ id: 0, step: 0, running: false });
+  const [auditPdfBusy, setAuditPdfBusy] = useState(false);
+  const auditTimers = useRef([]);
+  const chatEndRef = useRef(null);
+  useEffect(() => () => auditTimers.current.forEach(clearTimeout), []);
+  useEffect(() => { chatEndRef.current?.scrollIntoView({ block: 'end' }); }, [agentMessages, auditState.step]);
 
   const an = model?.an || null;
   const unitKey = units === 'auto' ? model?.guessedUnits || 'm' : units;
@@ -2337,8 +3610,8 @@ export default function App() {
   }, [an, aero, aoa]);
 
   const pyFluentScript = useMemo(
-    () => generatePyFluentMCPCode({ cadFileName, mach, aoa, sideslip, altitude, targetYPlus, turbulence }, aero),
-    [cadFileName, mach, aoa, sideslip, altitude, targetYPlus, turbulence, aero]
+    () => generatePyFluentMCPCode({ cadFileName, mach, aoa, sideslip, altitude, targetYPlus, turbulence, meshDensity }, aero, { R: model?.R }),
+    [cadFileName, mach, aoa, sideslip, altitude, targetYPlus, turbulence, meshDensity, aero, model]
   );
   const runCommand = useMemo(() => buildRunCommand(cadFileName), [cadFileName]);
 
@@ -2866,12 +4139,88 @@ export default function App() {
     setTargetYPlus(p.yPlus); setTurbulence(p.turbulence); setMeshDensity(p.meshDensity);
   };
 
+  // ==========================================================================
+  // 10B. ENVELOPE AUDIT (5 deterministic checks, stepped visibly over ~3 s)
+  // ==========================================================================
+  const AUDIT_STEPS = [
+    { id: 'loiter', label: 'Max-efficiency loiter sweep', tool: 'aeroflow_audit.max_ld_sweep' },
+    { id: 'stall', label: 'Stall & high-alpha departure check', tool: 'aeroflow_audit.stall_departure' },
+    { id: 'wave', label: 'Transonic wave-drag check', tool: 'aeroflow_audit.critical_mach' },
+    { id: 'crosswind', label: 'Crosswind sideslip check (β = 8°)', tool: 'aeroflow_audit.crosswind_beta8' },
+    { id: 'stability', label: 'Longitudinal static stability check', tool: 'aeroflow_audit.static_margin' }
+  ];
+
+  const runAudit = () => {
+    if (!an || auditState.running) return;
+    const cg = Math.max(-20, Math.min(80, parseFloat(auditCg) || 15));
+    const original = { aoa, mach, sideslip };
+    const audit = runEnvelopeAudit(an, { an, mach, aoa, sideslip: 0, altitude, metersPerUnit, sRefOverride, cRefOverride, targetYPlus, prismLayers, meshDensity }, cg);
+    const id = Date.now();
+    const time = new Date().toLocaleTimeString();
+    setRightTab('mcp');
+    setAuditState({ id, step: 0, running: true });
+    setAgentMessages((prev) => [...prev,
+      { role: 'user', text: `Run full envelope audit (CG at ${cg}% MAC)`, time },
+      { role: 'assistant', kind: 'auditProgress', id, audit, time }
+    ]);
+    auditTimers.current.forEach(clearTimeout);
+    auditTimers.current = [];
+    const r = audit.results;
+    // Visible viewport states for each step (restored at the end)
+    const views = [
+      () => setAoa(+r[0].data.best.a.toFixed(2)),
+      () => setAoa(+r[1].data.peak.a.toFixed(2)),
+      () => { setAoa(original.aoa); if (Number.isFinite(r[2].data.Mdd)) setMach(+r[2].data.Mdd.toFixed(2)); },
+      () => { setMach(original.mach); setSideslip(8); },
+      () => { setSideslip(original.sideslip); if (r[4].data.trim && r[4].data.trim.CL > 0.05) setAoa(+r[4].data.trim.a.toFixed(2)); }
+    ];
+    AUDIT_STEPS.forEach((st, k) => {
+      auditTimers.current.push(setTimeout(() => {
+        views[k]();
+        setRpcHistory((prev) => [{ timestamp: new Date().toLocaleTimeString(), method: st.tool, params: { cg_pct_mac: cg, result: r[k].pass ? 'PASS' : 'FAIL', value: r[k].value } }, ...prev.slice(0, 5)]);
+        setAuditState({ id, step: k + 1, running: true });
+      }, 600 * (k + 1)));
+    });
+    auditTimers.current.push(setTimeout(() => {
+      setAoa(original.aoa); setMach(original.mach); setSideslip(original.sideslip);
+      setAuditState({ id, step: AUDIT_STEPS.length, running: false });
+      setAgentMessages((prev) => [...prev, { role: 'assistant', kind: 'scorecard', id, audit, cadFileName, time: new Date().toLocaleTimeString() }]);
+    }, 600 * AUDIT_STEPS.length + 350));
+  };
+
+  const downloadAuditPdf = async (audit, fileName) => {
+    setAuditPdfBusy(true);
+    try {
+      let snapshotImg = null;
+      const t = T.current;
+      if (t.renderer) {
+        t.renderer.render(t.scene, t.camera);
+        const url = t.renderer.domElement.toDataURL('image/jpeg', 0.9);
+        snapshotImg = await new Promise((res) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => res(null); im.src = url; });
+      }
+      const blob = buildAuditPdf(audit, { fileName, generatedAt: new Date().toLocaleString(), snapshotImg });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `AeroFlow_Envelope_Audit_${fileName.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+    } finally {
+      setAuditPdfBusy(false);
+    }
+  };
+
   const handleSendPrompt = (customPrompt) => {
     const promptText = (customPrompt ?? chatInput).trim();
     if (!promptText) return;
     if (!customPrompt) setChatInput('');
-    setAgentMessages((prev) => [...prev, { role: 'user', text: promptText, time: new Date().toLocaleTimeString() }]);
     const lower = promptText.toLowerCase();
+    if (/\b(audit|certif\w*|envelope|scorecard)\b/.test(lower)) {
+      if (an) { runAudit(); return; }
+      setAgentMessages((prev) => [...prev, { role: 'user', text: promptText, time: new Date().toLocaleTimeString() }, { role: 'assistant', text: 'Upload a model first: the audit runs on your geometry.', time: new Date().toLocaleTimeString() }]);
+      return;
+    }
+    setAgentMessages((prev) => [...prev, { role: 'user', text: promptText, time: new Date().toLocaleTimeString() }]);
     let nM = mach, nA = aoa, nAlt = altitude, nB = sideslip, nT = turbulence;
     const mm = lower.match(/mach\s*([0-9]*\.?[0-9]+)/) || lower.match(/\bm\s*([0-9]*\.[0-9]+)/);
     if (mm) nM = Math.min(2.5, Math.max(0.05, parseFloat(mm[1])));
@@ -2894,6 +4243,12 @@ export default function App() {
     else if (lower.includes('sst') || lower.includes('omega')) nT = 'k-omega-sst';
     setMach(nM); setAoa(nA); setAltitude(nAlt); setSideslip(nB); setTurbulence(nT);
 
+    const understood = mm || am || bm || km || fm || mtr || /supersonic|transonic|stall|spalart|epsilon|sst|omega/.test(lower);
+    if (!understood) {
+      setAgentMessages((prev) => [...prev, { role: 'assistant', time: new Date().toLocaleTimeString(),
+        text: 'I can (1) set a flight condition, e.g. "Mach 0.3 at 2 km, AoA 6, sideslip 3", and give the quick estimate; (2) run the Envelope Audit: type "audit" or press the green Run Full Envelope Audit button above (also in the top bar); (3) prepare a real Fluent run: open the Run CFD tab, copy the script and run the command shown there on your machine.' }]);
+      return;
+    }
     let reply;
     if (!an) {
       reply = `Set Mach ${nM.toFixed(2)}, α ${nA.toFixed(1)}°, β ${nB.toFixed(1)}°, altitude ${nAlt.toLocaleString()} m. Upload a model to get loads and flow visualization.`;
@@ -2902,7 +4257,11 @@ export default function App() {
       reply = `${cadFileName} at Mach ${nM.toFixed(2)}, α ${nA.toFixed(1)}°, ${nAlt.toLocaleString()} m: CL ${est.CL.toFixed(3)}, CD ${est.CD.toFixed(4)}, L/D ${est.LD.toFixed(1)}, lift ${(est.liftN / 1000).toFixed(2)} kN, drag ${(est.dragN / 1000).toFixed(3)} kN (quick VLM estimate${est.stallSigma > 0.5 ? ' — beyond stall, separation model active' : ''}). Fluent setup: ${est.solverType}, Δy₁ = ${est.firstLayerHeightUm.toFixed(1)} µm for y⁺ = ${targetYPlus}.`;
     }
     setAgentMessages((prev) => [...prev, { role: 'assistant', text: reply, time: new Date().toLocaleTimeString() }]);
-    triggerAutomatedCFDRun('MCP Agent Tool Call');
+    setRpcHistory((prev) => [{
+      timestamp: new Date().toLocaleTimeString(),
+      method: 'aeroflow.estimate_flight_condition',
+      params: { cad_file: cadFileName, mach: nM, aoa_deg: nA, sideslip_deg: nB, altitude_m: nAlt, turbulence: nT }
+    }, ...prev.slice(0, 5)]);
   };
 
   const copyText = (text, key) => {
@@ -3112,7 +4471,7 @@ export default function App() {
               <h1 className="text-base font-bold tracking-tight text-white">AeroFlow <span className="text-cyan-400">MCP</span></h1>
               <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">PyFluent · FastMCP</span>
             </div>
-            <p className="text-xs text-slate-400">Upload-driven external aerodynamics: live VLM estimate + automated Ansys Fluent setup</p>
+            <p className="text-xs text-slate-400">Upload-driven external aerodynamics: live VLM estimate + automated Ansys Fluent setup <span className="ml-1 font-mono text-[10px] text-slate-500">build 2026-11-15 · envelope audit</span></p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
@@ -3126,15 +4485,18 @@ export default function App() {
             <span className="text-slate-400">SOLVER:</span>
             <span className="text-amber-300">{mach < 0.3 ? 'PRESSURE-COUPLED' : 'DENSITY-BASED'}</span>
           </div>
+          <button onClick={() => { setRightTab('mcp'); runAudit(); }} disabled={!an || auditState.running} title={an ? 'Run the 5-check envelope audit' : 'Upload a model first'} className="flex items-center gap-2 px-3.5 py-2 rounded-lg font-semibold text-xs bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/50 disabled:opacity-40 cursor-pointer">
+            <Gauge className="w-3.5 h-3.5" /> {auditState.running ? `Auditing ${Math.min(auditState.step + 1, 5)}/5…` : 'Envelope Audit'}
+          </button>
           <button onClick={openAndGenerateReportPreview} disabled={!an} className="flex items-center gap-2 px-3.5 py-2 rounded-lg font-semibold text-xs bg-slate-800/90 hover:bg-slate-700 text-cyan-300 border border-cyan-500/40 disabled:opacity-40 cursor-pointer">
             <FileText className="w-3.5 h-3.5 text-cyan-400" /> Export PDF Report
           </button>
           <button
-            onClick={() => { setRightTab('code'); triggerAutomatedCFDRun('One-Click Solve'); }}
+            onClick={() => setRightTab('code')}
             disabled={isSimulating}
             className={`flex items-center gap-2 px-4 py-2 rounded-lg font-semibold text-xs transition-all shadow-lg cursor-pointer ${isSimulating ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40' : 'bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 hover:from-cyan-400 hover:to-blue-500'}`}
           >
-            {isSimulating ? (<><RefreshCw className="w-3.5 h-3.5 animate-spin" /> Dispatching ({progressIter}/{iterations})…</>) : (<><Play className="w-3.5 h-3.5 fill-current" /> Launch CFD via MCP</>)}
+            <Play className="w-3.5 h-3.5 fill-current" /> Run CFD in Fluent
           </button>
         </div>
       </header>
@@ -3297,7 +4659,7 @@ export default function App() {
                   <option value={0.8}>y⁺ = 0.8</option>
                   <option value={1.0}>y⁺ = 1.0 (SST)</option>
                   <option value={5.0}>y⁺ = 5.0</option>
-                  <option value={30.0}>y⁺ = 30 (wall fn)</option>
+                  <option value={30.0}>y⁺ = 30 (wall fn, student-safe)</option>
                 </select>
               </div>
               <div>
@@ -3405,9 +4767,10 @@ export default function App() {
                 {flowStats && an && (showStreamlines || showVortices) && (
                   <div className="mt-1.5">
                     <div className="w-60 h-1.5 rounded-full" style={{ background: STREAM_CSS }} />
-                    <div className="flex justify-between text-[9px] font-mono text-slate-500 mt-0.5">
-                      <span>slower</span><span>streamlines |V| vs V∞ · {flowStats.lines} lines · {flowStats.ms} ms</span><span>faster</span>
+                    <div className="flex justify-between text-[9px] font-mono text-slate-500 mt-0.5 w-60">
+                      <span>slower</span><span>streamlines |V| vs V∞</span><span>faster</span>
                     </div>
+                    <div className="text-[9px] font-mono text-slate-600">{flowStats.lines} lines · {flowStats.ms} ms</div>
                   </div>
                 )}
               </div>
@@ -3572,24 +4935,94 @@ export default function App() {
 
           {rightTab === 'mcp' && (
             <div className="flex-1 flex flex-col overflow-hidden p-3 gap-3">
+              <div className="rounded-xl border border-emerald-500/40 bg-gradient-to-br from-emerald-500/10 to-cyan-500/5 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-emerald-300 flex items-center gap-1.5"><Gauge className="w-3.5 h-3.5" /> Envelope Audit</div>
+                    <div className="text-[10px] text-slate-400">5 automated checks → pass/fail scorecard + PDF</div>
+                  </div>
+                  <label className="text-[10px] text-slate-400 text-right">
+                    CG (% MAC)
+                    <input value={auditCg} onChange={(e) => setAuditCg(e.target.value)} className="mt-0.5 w-16 block bg-slate-950 border border-slate-700 rounded px-1.5 py-1 text-[11px] font-mono text-white text-right" />
+                  </label>
+                </div>
+                <button onClick={runAudit} disabled={!an || auditState.running} className={`w-full flex items-center justify-center gap-2 py-2.5 rounded-lg font-bold text-xs cursor-pointer transition-all ${auditState.running ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40' : 'bg-gradient-to-r from-emerald-500 to-cyan-500 text-slate-950 hover:from-emerald-400 hover:to-cyan-400 disabled:opacity-40 disabled:cursor-not-allowed'}`}>
+                  {auditState.running ? (<><RefreshCw className="w-3.5 h-3.5 animate-spin" /> Auditing… step {Math.min(auditState.step + 1, 5)}/5</>) : (<><Play className="w-3.5 h-3.5 fill-current" /> Run Full Envelope Audit</>)}
+                </button>
+                <div className="text-[10px] text-slate-500 leading-snug">
+                  {an ? <>Set your real CG first: stability and crosswind results depend on it{an.ref ? ` (MAC ${(an.ref.c * metersPerUnit * 1000).toFixed(0)} mm, its LE ${((an.ref.xLEmac - an.bbox.min[0]) * metersPerUnit * 1000).toFixed(0)} mm behind the nose)` : ''}. Preliminary screening on the fast estimate, not a certification.</> : 'Upload a model to enable the audit.'}
+                </div>
+              </div>
               <div className="space-y-1.5">
                 <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">Quick prompts</div>
                 <div className="flex flex-wrap gap-1.5">
-                  {['Cruise at Mach 0.78, 11 km, AoA 2.5 deg', 'Find the stall: alpha 16 at 1,000 m', 'Takeoff at Mach 0.2, sea level, AoA 8 deg', 'Crosswind check: sideslip 6, Mach 0.3'].map((s) => (
+                  {['Cruise at Mach 0.78, 11 km, AoA 2.5 deg', 'Takeoff at Mach 0.2, sea level, AoA 8 deg', 'Crosswind check: sideslip 6, Mach 0.3', 'Run an envelope audit'].map((s) => (
                     <button key={s} onClick={() => handleSendPrompt(s)} className="text-[11px] bg-slate-900 hover:bg-slate-800 text-cyan-300 border border-slate-800 hover:border-cyan-500/40 rounded-full px-2.5 py-1 cursor-pointer truncate max-w-full">"{s}"</button>
                   ))}
                 </div>
               </div>
               <div className="flex-1 overflow-y-auto space-y-2.5 pr-1 bg-slate-950/60 border border-slate-800/80 rounded-lg p-3">
                 {agentMessages.map((msg, idx) => (
-                  <div key={idx} className={`p-2.5 rounded-lg text-xs leading-relaxed ${msg.role === 'user' ? 'bg-cyan-500/15 border border-cyan-500/30 text-cyan-100 ml-6' : 'bg-slate-900/90 border border-slate-800 text-slate-200 mr-4'}`}>
+                  <div key={idx} className={`p-2.5 rounded-lg text-xs leading-relaxed ${msg.role === 'user' ? 'bg-cyan-500/15 border border-cyan-500/30 text-cyan-100 ml-6' : msg.kind === 'scorecard' ? (msg.audit.overall ? 'bg-emerald-950/40 border border-emerald-500/40 text-slate-200' : 'bg-rose-950/30 border border-rose-500/40 text-slate-200') : 'bg-slate-900/90 border border-slate-800 text-slate-200 mr-4'}`}>
                     <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 mb-1">
                       <span className="font-bold uppercase text-cyan-400">{msg.role === 'user' ? 'Engineer' : 'AeroFlow Agent'}</span>
                       <span>{msg.time}</span>
                     </div>
-                    <div>{msg.text}</div>
+                    {msg.kind === 'auditProgress' ? (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] text-slate-300">Running the envelope audit on <span className="font-mono text-cyan-300">{cadFileName}</span> at M {msg.audit.condition.mach.toFixed(2)}, α {msg.audit.condition.aoa.toFixed(1)}°, CG {msg.audit.condition.cgPctMac}% MAC…</div>
+                        {AUDIT_STEPS.map((st, k) => {
+                          const step = msg.id === auditState.id ? auditState.step : AUDIT_STEPS.length;
+                          const done = k < step, active = k === step && msg.id === auditState.id && auditState.running;
+                          const res = msg.audit.results[k];
+                          return (
+                            <div key={st.id} className={`flex items-start gap-2 rounded-md px-2 py-1.5 border ${done ? (res.pass ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-rose-500/30 bg-rose-500/5') : active ? 'border-amber-500/40 bg-amber-500/5' : 'border-slate-800'}`}>
+                              <span className="mt-0.5 shrink-0">
+                                {done ? (res.pass ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <X className="w-3.5 h-3.5 text-rose-400" />) : active ? <Loader className="w-3.5 h-3.5 text-amber-300 animate-spin" /> : <span className="block w-3.5 h-3.5 rounded-full border border-slate-600" />}
+                              </span>
+                              <div className="min-w-0">
+                                <div className={`text-[11px] font-semibold ${done ? 'text-slate-100' : 'text-slate-400'}`}>{k + 1}. {st.label}</div>
+                                {done && <div className="text-[10px] font-mono text-cyan-300">{res.value}</div>}
+                                {active && <div className="text-[10px] font-mono text-amber-300">calling {st.tool}…</div>}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : msg.kind === 'scorecard' ? (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className={`text-sm font-bold ${msg.audit.overall ? 'text-emerald-300' : 'text-rose-300'}`}>
+                            {msg.audit.overall ? 'ALL CHECKS PASSED' : 'ATTENTION REQUIRED'}
+                          </span>
+                          <span className="text-[11px] font-mono text-slate-300">{msg.audit.passed}/{msg.audit.total} PASS</span>
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-400">Engineering Scorecard · {msg.cadFileName} · M {msg.audit.condition.mach.toFixed(2)} · α {msg.audit.condition.aoa.toFixed(1)}° · {Math.round(msg.audit.condition.altitude).toLocaleString()} m · CG {msg.audit.condition.cgPctMac}% MAC</div>
+                        <div className="rounded-md border border-slate-800 overflow-hidden">
+                          {msg.audit.results.map((r, k) => (
+                            <div key={r.id} className={`px-2 py-1.5 ${k ? 'border-t border-slate-800' : ''}`}>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] font-semibold text-slate-100">{k + 1}. {r.title}</span>
+                                <span className={`shrink-0 text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${r.pass ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'}`}>{r.pass ? 'PASS' : 'FAIL'}</span>
+                              </div>
+                              <div className="text-[10px] font-mono text-cyan-300">{r.value}</div>
+                              <div className="text-[10px] text-slate-500">Criterion: {r.criterion}</div>
+                              {!r.pass && <div className="text-[10px] text-rose-200">→ {r.details[0]}</div>}
+                              {r.pass && r.id === 'stability' && <div className="text-[10px] text-slate-400">→ {r.details[1]}</div>}
+                            </div>
+                          ))}
+                        </div>
+                        <button onClick={() => downloadAuditPdf(msg.audit, msg.cadFileName)} disabled={auditPdfBusy} className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs cursor-pointer disabled:opacity-50">
+                          <Download className="w-3.5 h-3.5" /> {auditPdfBusy ? 'Building PDF…' : 'Download Audit PDF'}
+                        </button>
+                        <div className="text-[10px] text-slate-500">Preliminary design screening from the vortex-lattice + empirical model, not a certification. Verify failed or marginal items in Fluent (Run CFD tab).</div>
+                      </div>
+                    ) : (
+                      <div>{msg.text}</div>
+                    )}
                   </div>
                 ))}
+                <div ref={chatEndRef} />
               </div>
               <form onSubmit={(e) => { e.preventDefault(); handleSendPrompt(); }} className="flex gap-2">
                 <input type="text" value={chatInput} onChange={(e) => setChatInput(e.target.value)} placeholder="e.g. 'Mach 0.85 at 11 km, AoA 4'" className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-cyan-400 outline-none" />
@@ -3640,7 +5073,13 @@ export default function App() {
                   </button>
                 </div>
                 <div className="text-[10px] text-slate-400 leading-relaxed">
-                  It wraps your mesh in a wind tunnel, meshes and solves in Fluent, and prints a result dictionary. To use it as an MCP server instead, run <span className="font-mono text-slate-300">python aero_mcp_server.py</span>.
+                  It wraps your mesh in a wind tunnel, meshes and solves in Fluent, iterates until CL and CD stop changing (up to 400 iterations), prints a result dictionary (CL, CD, L/D, lift and drag in N), and writes a full PDF report next to your STL: <span className="font-mono text-emerald-300">{cadFileName.replace(/\.[^.]+$/, '')}_AeroFlow_Report.pdf</span> (setup, results vs. this app's estimate, geometry views, convergence, surface Cp/Cf). To use it as an MCP server instead, run <span className="font-mono text-slate-300">python aero_mcp_server.py</span>.
+                </div>
+                <div className="text-[10px] text-slate-300 bg-slate-900/70 border border-slate-700 rounded p-1.5 leading-relaxed">
+                  {model
+                    ? <>The script rotates your model into the tunnel using the orientation shown in the viewer (nose → −X, up → +Z), then pitches it to α = {aoa}° and yaws it to β = {sideslip}°. If the viewer shows the nose the wrong way, fix it with the Align buttons before copying the script.</>
+                    : <>No model loaded: the script assumes the STL nose already points to −X with +Z up. Upload the model here so the orientation is detected for you.</>}
+                  {' '}On the Student licence the surface is rebuilt watertight: only parts thinner than one surface cell (trailing edges) are thickened and gaps narrower than about two cells are bridged; the rest of the shape is kept, so Fluent's coarse mesh can't cross itself (drag reads somewhat high). If every improved attempt fails, the last retry uses the original inflated geometry, which always meshes. With max_cells above 2,000,000 a watertight STL goes to Fluent unchanged. The mesh is sized to fit the 1M-cell Ansys Student limit (add max_cells=5000000 to the command on a full licence), the aircraft's hollow interior is not meshed, and if a step fails it waits, then retries on a coarser mesh and finally with the rebuilt geometry.
                 </div>
                 {model && model.format !== 'Binary STL' && (
                   <div className="text-[10px] text-amber-200 bg-amber-500/10 border border-amber-500/40 rounded p-1.5 flex gap-1.5">
@@ -3652,7 +5091,7 @@ export default function App() {
               <div className="flex items-center justify-between">
                 <div>
                   <div className="text-xs font-bold text-slate-200">aero_mcp_server.py</div>
-                  <div className="text-[11px] text-slate-400">Defaults follow the current Mach, α, β, altitude and reference values</div>
+                  <div className="text-[11px] text-slate-400">Defaults follow the current Mach, α, β, altitude, y⁺, mesh level, orientation and reference values</div>
                 </div>
                 <div className="flex gap-1.5">
                   <button onClick={downloadPythonFile} className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-mono cursor-pointer">
