@@ -1,16 +1,3 @@
-# GitHub "About" Sidebar Blurb & Topics
-
-> **Copy-paste one of these into the "About" description box in the top-right corner of your GitHub repository:**
-
-* **Option 1 (Concise & High-Impact — 242 chars):**
-  Real-time 3D aerodynamics studio & headless ANSYS Fluent MCP server. Solves VLM polars, Biot–Savart streamlines & GPU surface $C_p$/$C_f$ on 1.4M+ triangle STLs in $<200\text{ ms}$, and automates watertight Poly-Hexcore RANS CFD via PyFluent.
-* **Option 2 (Short & Punchy — 158 chars):**
-  Upload-driven 3D external aerodynamics viewer (VLM + Voxel SDF + GLSL shaders) with an agentic Model Context Protocol (MCP) server for headless ANSYS Fluent.
-
-**Suggested GitHub Topics (Tags):**
-`aerodynamics` `cfd` `ansys-fluent` `pyfluent` `vortex-lattice-method` `webgl` `threejs` `glsl` `model-context-protocol` `mcp` `aerospace-engineering` `uav` `react`
-
----
 
 # AeroFlow MCP — Real-Time 3D Aerodynamics & Headless ANSYS Fluent Studio
 
@@ -55,37 +42,3 @@ Drop any raw `.stl`, `.obj`, or `.ply` aircraft or UAV mesh (tested up to $1.4\t
 | **Frontend UI & 3D Viewport** | React, Three.js, Custom GLSL Shaders, Tailwind CSS, Recharts | Full-screen Tactical HUD, interactive 3D wind tunnel, polar plots, and PDF report compiler |
 | **In-Browser Physics Kernel** | Pure JavaScript (`Float32Array` / `Float64Array` LU Solver + 3D EDT) | Voxel SDF generation, planform extraction, 3D VLM solver, and RK2 Biot–Savart streamline tracer |
 | **Agentic CFD Backend** | Python, `ansys-fluent-core` (`PyFluent`), `mcp` (`MCPServer`), FastAPI, NumPy | Marching-Tetrahedra manifold wrapper, headless Poly-Hexcore meshing, and $k$-$\omega$ SST RANS solver |
-
----
-
-## Quick Start
-
-### 1. Run the Web Studio Locally
-```bash
-git clone https://github.com/LykanHypersport77/AeroFlow-MCP.git
-cd AeroFlow-MCP
-npm install
-npm run dev
-```
-Open `http://localhost:5173` and drag-and-drop any `.stl`, `.obj`, or `.ply` aircraft model into the viewport.
-
-### 2. Run the Headless ANSYS Fluent MCP Server (Optional — Requires ANSYS Fluent)
-```bash
-pip install ansys-fluent-core numpy mcp fastapi uvicorn
-```
-To run an automated headless Poly-Hexcore mesh + $k$-$\omega$ SST CFD solve on any `.stl` file from the terminal:
-```bash
-python -c "import aero_mcp_server as s; print(s.run_automated_external_aero_cfd('Drone100.stl', mach=0.20, aoa_deg=4.0))"
-```
-Or launch the local HTTP bridge so the **"Run CFD Sweep"** button in the web UI triggers ANSYS Fluent directly:
-```bash
-python aero_mcp_server.py --http
-```
-
----
-
-## Author
-
-**Eilman Karim**  
-B.S. Mechanical Engineering — Oregon State University  
-[GitHub](https://github.com/LykanHypersport77) · [Email](mailto:roudrokarim@gmail.com)
