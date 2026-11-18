@@ -3648,7 +3648,7 @@ export default function App() {
     const t = T.current;
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x1d2433);
+    scene.background = new THREE.Color(0x1b1e23);
     const camera = new THREE.PerspectiveCamera(38, 1, 0.02, 400);
     const renderer = new THREE.WebGLRenderer({ antialias: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -3658,12 +3658,12 @@ export default function App() {
     renderer.domElement.style.touchAction = 'none';
     container.appendChild(renderer.domElement);
 
-    scene.add(new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.9));
+    scene.add(new THREE.HemisphereLight(0xe5e7eb, 0x1f2328, 0.9));
     const key = new THREE.DirectionalLight(0xffffff, 0.9);
     key.position.set(4, 8, 6);
     scene.add(key);
 
-    const grid = new THREE.GridHelper(30, 60, 0x475569, 0x2c3648);
+    const grid = new THREE.GridHelper(30, 60, 0x4b525c, 0x2a2f36);
     grid.visible = false;
     scene.add(grid);
 
@@ -4435,14 +4435,14 @@ export default function App() {
   const layerBtn = (on, set, label, onCls) => (
     <button
       onClick={() => set(!on)}
-      className={`px-2 py-1 rounded text-[11px] font-mono cursor-pointer transition-all border ${on ? onCls : 'text-slate-400 hover:text-slate-200 border-transparent'}`}
+      className={`px-2 py-1 rounded text-[11px] font-mono cursor-pointer transition-all border ${on ? onCls : 'text-zinc-400 hover:text-zinc-200 border-transparent'}`}
     >
       {label}
     </button>
   );
   const cpMinLegend = aero.hasModel ? -Math.min(4, Math.max(1.2, 0.9 + 1.4 * Math.abs(aero.CL) / Math.sqrt(Math.max(Math.abs(1 - mach * mach), 0.12)))) : -1.5;
   const cpMaxLegend = mach > 0.05 ? (Math.pow(1 + 0.2 * mach * mach, 3.5) - 1) / (0.7 * mach * mach) : 1;
-  const tooltipStyle = { backgroundColor: '#090d18', borderColor: '#1e293b', fontSize: '11px' };
+  const tooltipStyle = { backgroundColor: '#1c2026', borderColor: '#2c323a', fontSize: '11px', color: '#e4e4e7' };
   const geomStats = an ? [
     ['Span b', `${(an.ref.b * metersPerUnit).toFixed(3)} m`],
     ['Length', `${(an.length * metersPerUnit).toFixed(3)} m`],
@@ -4459,42 +4459,42 @@ export default function App() {
   ] : [];
 
   return (
-    <div className="min-h-screen bg-[#060911] text-slate-100 flex flex-col font-sans selection:bg-cyan-500/30">
+    <div className="min-h-screen bg-[#15181c] text-zinc-100 flex flex-col font-sans selection:bg-sky-500/30">
       {/* HEADER */}
-      <header className="border-b border-slate-800/80 bg-[#090d18]/90 backdrop-blur-md px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 z-20">
+      <header className="border-b border-[#2c323a] bg-[#1a1d22] backdrop-blur-md px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 z-20">
         <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20">
-            <Wind className="w-5 h-5 text-slate-950 stroke-[2.4]" />
+          <div className="w-9 h-9 rounded-lg bg-sky-400 flex items-center justify-center ">
+            <Wind className="w-5 h-5 text-zinc-950 stroke-[2.4]" />
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="text-base font-bold tracking-tight text-white">AeroFlow <span className="text-cyan-400">MCP</span></h1>
-              <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">PyFluent · FastMCP</span>
+              <h1 className="text-base font-bold tracking-tight text-white">AeroFlow <span className="text-sky-400">MCP</span></h1>
+              <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30">PyFluent · FastMCP</span>
             </div>
-            <p className="text-xs text-slate-400">Upload-driven external aerodynamics: live VLM estimate + automated Ansys Fluent setup <span className="ml-1 font-mono text-[10px] text-slate-500">build 2026-11-15 · envelope audit</span></p>
+            <p className="text-xs text-zinc-400">Upload-driven external aerodynamics: live VLM estimate + automated Ansys Fluent setup <span className="ml-1 font-mono text-[10px] text-zinc-500">build 2026-11-17 · gray theme</span></p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
-          <div className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-900/90 border border-slate-800 text-xs font-mono">
-            <span className={`w-2 h-2 rounded-full ${an ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`} />
-            <span className="text-slate-400">MODEL:</span>
-            <span className={an ? 'text-emerald-400 font-semibold' : 'text-slate-400'}>{an ? `${model.triangles.toLocaleString()} tris` : 'none loaded'}</span>
+          <div className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#23282f]/90 border border-[#2c323a] text-xs font-mono">
+            <span className={`w-2 h-2 rounded-full ${an ? 'bg-sky-400 animate-pulse' : 'bg-zinc-500'}`} />
+            <span className="text-zinc-400">MODEL:</span>
+            <span className={an ? 'text-sky-400 font-semibold' : 'text-zinc-400'}>{an ? `${model.triangles.toLocaleString()} tris` : 'none loaded'}</span>
           </div>
-          <div className="hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-900/90 border border-slate-800 text-xs font-mono">
-            <Cpu className="w-3.5 h-3.5 text-cyan-400" />
-            <span className="text-slate-400">SOLVER:</span>
-            <span className="text-amber-300">{mach < 0.3 ? 'PRESSURE-COUPLED' : 'DENSITY-BASED'}</span>
+          <div className="hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#23282f]/90 border border-[#2c323a] text-xs font-mono">
+            <Cpu className="w-3.5 h-3.5 text-sky-400" />
+            <span className="text-zinc-400">SOLVER:</span>
+            <span className="text-sky-300">{mach < 0.3 ? 'PRESSURE-COUPLED' : 'DENSITY-BASED'}</span>
           </div>
-          <button onClick={() => { setRightTab('mcp'); runAudit(); }} disabled={!an || auditState.running} title={an ? 'Run the 5-check envelope audit' : 'Upload a model first'} className="flex items-center gap-2 px-3.5 py-2 rounded-lg font-semibold text-xs bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/50 disabled:opacity-40 cursor-pointer">
+          <button onClick={() => { setRightTab('mcp'); runAudit(); }} disabled={!an || auditState.running} title={an ? 'Run the 5-check envelope audit' : 'Upload a model first'} className="flex items-center gap-2 px-3.5 py-2 rounded-lg font-semibold text-xs bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/50 disabled:opacity-40 cursor-pointer">
             <Gauge className="w-3.5 h-3.5" /> {auditState.running ? `Auditing ${Math.min(auditState.step + 1, 5)}/5…` : 'Envelope Audit'}
           </button>
-          <button onClick={openAndGenerateReportPreview} disabled={!an} className="flex items-center gap-2 px-3.5 py-2 rounded-lg font-semibold text-xs bg-slate-800/90 hover:bg-slate-700 text-cyan-300 border border-cyan-500/40 disabled:opacity-40 cursor-pointer">
-            <FileText className="w-3.5 h-3.5 text-cyan-400" /> Export PDF Report
+          <button onClick={openAndGenerateReportPreview} disabled={!an} className="flex items-center gap-2 px-3.5 py-2 rounded-lg font-semibold text-xs bg-[#2b3139]/90 hover:bg-[#353c45] text-sky-300 border border-sky-500/40 disabled:opacity-40 cursor-pointer">
+            <FileText className="w-3.5 h-3.5 text-sky-400" /> Export PDF Report
           </button>
           <button
             onClick={() => setRightTab('code')}
             disabled={isSimulating}
-            className={`flex items-center gap-2 px-4 py-2 rounded-lg font-semibold text-xs transition-all shadow-lg cursor-pointer ${isSimulating ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40' : 'bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 hover:from-cyan-400 hover:to-blue-500'}`}
+            className={`flex items-center gap-2 px-4 py-2 rounded-lg font-semibold text-xs transition-all shadow-lg cursor-pointer ${isSimulating ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40' : 'bg-sky-400 text-zinc-950 hover:bg-sky-300'}`}
           >
             <Play className="w-3.5 h-3.5 fill-current" /> Run CFD in Fluent
           </button>
@@ -4505,10 +4505,10 @@ export default function App() {
         {/* LEFT PANEL */}
         <aside className="lg:col-span-3 flex flex-col gap-3 overflow-y-auto pr-1 max-h-[calc(100vh-76px)]">
           {/* Card 1: Model */}
-          <div className="bg-[#0b101e] border border-slate-800/90 rounded-xl p-3.5">
+          <div className="bg-[#1c2026] border border-[#2c323a] rounded-xl p-3.5">
             <div className="flex items-center justify-between mb-2.5">
-              <span className="text-xs font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5"><Box className="w-3.5 h-3.5" /> 1. Your Aircraft</span>
-              <button onClick={() => fileInputRef.current?.click()} className="text-[11px] font-mono text-cyan-300 hover:text-cyan-200 cursor-pointer flex items-center gap-1 bg-cyan-500/10 px-2 py-1 rounded border border-cyan-500/30">
+              <span className="text-xs font-bold uppercase tracking-wider text-sky-400 flex items-center gap-1.5"><Box className="w-3.5 h-3.5" /> 1. Your Aircraft</span>
+              <button onClick={() => fileInputRef.current?.click()} className="text-[11px] font-mono text-sky-300 hover:text-sky-200 cursor-pointer flex items-center gap-1 bg-sky-500/10 px-2 py-1 rounded border border-sky-500/30">
                 <Upload className="w-3 h-3" /> {model ? 'Replace' : 'Upload'}
               </button>
               <input ref={fileInputRef} type="file" accept=".stl,.obj,.ply,.step,.stp,.iges,.igs" className="hidden" onChange={(e) => { handleFile(e.target.files?.[0]); e.target.value = ''; }} />
@@ -4520,11 +4520,11 @@ export default function App() {
                 onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
                 onDragLeave={() => setDragOver(false)}
                 onDrop={onDrop}
-                className={`cursor-pointer rounded-lg border-2 border-dashed p-5 text-center transition-all ${dragOver ? 'border-cyan-400 bg-cyan-500/10' : 'border-slate-700 hover:border-cyan-500/50 bg-slate-950/40'}`}
+                className={`cursor-pointer rounded-lg border-2 border-dashed p-5 text-center transition-all ${dragOver ? 'border-sky-400 bg-sky-500/10' : 'border-[#3a414a] hover:border-sky-500/50 bg-[#16191d]/40'}`}
               >
-                <Upload className="w-6 h-6 mx-auto text-cyan-400 mb-2" />
-                <div className="text-xs font-semibold text-slate-200">Drop a model or click to browse</div>
-                <div className="text-[10px] font-mono text-slate-400 mt-1">STL (binary/ASCII) · OBJ · PLY — any size</div>
+                <Upload className="w-6 h-6 mx-auto text-sky-400 mb-2" />
+                <div className="text-xs font-semibold text-zinc-200">Drop a model or click to browse</div>
+                <div className="text-[10px] font-mono text-zinc-400 mt-1">STL (binary/ASCII) · OBJ · PLY — any size</div>
               </div>
             )}
 
@@ -4536,49 +4536,49 @@ export default function App() {
 
             {model && (
               <div className="space-y-2.5">
-                <div className="p-2.5 rounded-lg border bg-emerald-500/10 border-emerald-500/50">
+                <div className="p-2.5 rounded-lg border bg-sky-500/10 border-sky-500/50">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-emerald-300 truncate">{model.fileName}</span>
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 shrink-0">FULL RES</span>
+                    <span className="text-xs font-bold text-sky-300 truncate">{model.fileName}</span>
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 shrink-0">FULL RES</span>
                   </div>
-                  <div className="text-[10px] font-mono text-slate-300 mt-1">{model.format} · {model.triangles.toLocaleString()} tris · {model.fileMB.toFixed(1)} MB</div>
+                  <div className="text-[10px] font-mono text-zinc-300 mt-1">{model.format} · {model.triangles.toLocaleString()} tris · {model.fileMB.toFixed(1)} MB</div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2">
-                  <label className="text-[10px] text-slate-400">
+                  <label className="text-[10px] text-zinc-400">
                     File units
-                    <select value={units} onChange={(e) => setUnits(e.target.value)} className="mt-1 w-full bg-slate-900 border border-slate-800 rounded px-2 py-1 text-[11px] font-mono text-white">
+                    <select value={units} onChange={(e) => setUnits(e.target.value)} className="mt-1 w-full bg-[#23282f] border border-[#2c323a] rounded px-2 py-1 text-[11px] font-mono text-white">
                       <option value="auto">Auto ({UNIT_LABELS[model.guessedUnits]})</option>
                       {Object.keys(UNIT_SCALE).map((u) => <option key={u} value={u}>{UNIT_LABELS[u]}</option>)}
                     </select>
                   </label>
-                  <div className="text-[10px] text-slate-400">
+                  <div className="text-[10px] text-zinc-400">
                     Align (nose → wind)
                     <div className="mt-1 grid grid-cols-3 gap-1">
-                      <button onClick={() => reorient('y', 2)} title="Flip nose/tail" className="px-1 py-1 rounded bg-slate-900 hover:bg-slate-800 text-[10px] font-mono text-cyan-300 border border-slate-700 cursor-pointer">Nose↔</button>
-                      <button onClick={() => reorient('x', 2)} title="Flip upside-down" className="px-1 py-1 rounded bg-slate-900 hover:bg-slate-800 text-[10px] font-mono text-cyan-300 border border-slate-700 cursor-pointer">Up↕</button>
-                      <button onClick={() => reorient('y', 1)} title="Rotate 90° about vertical" className="px-1 py-1 rounded bg-slate-900 hover:bg-slate-800 text-[10px] font-mono text-cyan-300 border border-slate-700 cursor-pointer">Yaw90</button>
-                      <button onClick={() => reorient('x', 1)} title="Rotate 90° about length axis" className="px-1 py-1 rounded bg-slate-900 hover:bg-slate-800 text-[10px] font-mono text-cyan-300 border border-slate-700 cursor-pointer">Roll90</button>
-                      <button onClick={() => reorient('z', 1)} title="Rotate 90° about span axis" className="px-1 py-1 rounded bg-slate-900 hover:bg-slate-800 text-[10px] font-mono text-cyan-300 border border-slate-700 cursor-pointer col-span-2">Pitch90</button>
+                      <button onClick={() => reorient('y', 2)} title="Flip nose/tail" className="px-1 py-1 rounded bg-[#23282f] hover:bg-[#2b3139] text-[10px] font-mono text-sky-300 border border-[#3a414a] cursor-pointer">Nose↔</button>
+                      <button onClick={() => reorient('x', 2)} title="Flip upside-down" className="px-1 py-1 rounded bg-[#23282f] hover:bg-[#2b3139] text-[10px] font-mono text-sky-300 border border-[#3a414a] cursor-pointer">Up↕</button>
+                      <button onClick={() => reorient('y', 1)} title="Rotate 90° about vertical" className="px-1 py-1 rounded bg-[#23282f] hover:bg-[#2b3139] text-[10px] font-mono text-sky-300 border border-[#3a414a] cursor-pointer">Yaw90</button>
+                      <button onClick={() => reorient('x', 1)} title="Rotate 90° about length axis" className="px-1 py-1 rounded bg-[#23282f] hover:bg-[#2b3139] text-[10px] font-mono text-sky-300 border border-[#3a414a] cursor-pointer">Roll90</button>
+                      <button onClick={() => reorient('z', 1)} title="Rotate 90° about span axis" className="px-1 py-1 rounded bg-[#23282f] hover:bg-[#2b3139] text-[10px] font-mono text-sky-300 border border-[#3a414a] cursor-pointer col-span-2">Pitch90</button>
                     </div>
                   </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2">
-                  <label className="text-[10px] text-slate-400">
-                    S_ref (m²) <span className="text-slate-500">blank = auto</span>
-                    <input value={sRefInput} onChange={(e) => setSRefInput(e.target.value)} placeholder={(an.ref.S * metersPerUnit ** 2).toFixed(4)} className="mt-1 w-full bg-slate-900 border border-slate-800 rounded px-2 py-1 text-[11px] font-mono text-white placeholder-slate-500" />
+                  <label className="text-[10px] text-zinc-400">
+                    S_ref (m²) <span className="text-zinc-500">blank = auto</span>
+                    <input value={sRefInput} onChange={(e) => setSRefInput(e.target.value)} placeholder={(an.ref.S * metersPerUnit ** 2).toFixed(4)} className="mt-1 w-full bg-[#23282f] border border-[#2c323a] rounded px-2 py-1 text-[11px] font-mono text-white placeholder-zinc-500" />
                   </label>
-                  <label className="text-[10px] text-slate-400">
-                    c_ref (m) <span className="text-slate-500">blank = auto</span>
-                    <input value={cRefInput} onChange={(e) => setCRefInput(e.target.value)} placeholder={(an.ref.c * metersPerUnit).toFixed(4)} className="mt-1 w-full bg-slate-900 border border-slate-800 rounded px-2 py-1 text-[11px] font-mono text-white placeholder-slate-500" />
+                  <label className="text-[10px] text-zinc-400">
+                    c_ref (m) <span className="text-zinc-500">blank = auto</span>
+                    <input value={cRefInput} onChange={(e) => setCRefInput(e.target.value)} placeholder={(an.ref.c * metersPerUnit).toFixed(4)} className="mt-1 w-full bg-[#23282f] border border-[#2c323a] rounded px-2 py-1 text-[11px] font-mono text-white placeholder-zinc-500" />
                   </label>
                 </div>
 
-                <div className="grid grid-cols-2 gap-x-3 gap-y-1 bg-slate-950/70 border border-slate-800 rounded-lg p-2">
+                <div className="grid grid-cols-2 gap-x-3 gap-y-1 bg-[#16191d]/70 border border-[#2c323a] rounded-lg p-2">
                   {geomStats.map(([k, v]) => (
                     <div key={k} className="flex justify-between text-[10px] font-mono">
-                      <span className="text-slate-500">{k}</span><span className="text-slate-200">{v}</span>
+                      <span className="text-zinc-500">{k}</span><span className="text-zinc-200">{v}</span>
                     </div>
                   ))}
                 </div>
@@ -4587,46 +4587,46 @@ export default function App() {
           </div>
 
           {/* Card 2: Flight regimes */}
-          <div className="bg-[#0b101e] border border-slate-800/90 rounded-xl p-3.5">
-            <span className="text-xs font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5 mb-2.5"><Compass className="w-3.5 h-3.5" /> 2. One-Click Flight Regimes</span>
+          <div className="bg-[#1c2026] border border-[#2c323a] rounded-xl p-3.5">
+            <span className="text-xs font-bold uppercase tracking-wider text-sky-400 flex items-center gap-1.5 mb-2.5"><Compass className="w-3.5 h-3.5" /> 2. One-Click Flight Regimes</span>
             <div className="grid grid-cols-2 gap-1.5">
               {FLIGHT_REGIME_PRESETS.map((p) => (
-                <button key={p.id} onClick={() => applyRegimePreset(p)} className="text-left p-2 rounded-lg bg-slate-900/80 hover:bg-slate-800/90 border border-slate-800 hover:border-cyan-500/40 transition-all cursor-pointer group">
-                  <div className="text-xs font-semibold text-slate-200 group-hover:text-cyan-300">{p.label}</div>
-                  <div className="text-[10px] font-mono text-cyan-400/90">{p.badge}</div>
+                <button key={p.id} onClick={() => applyRegimePreset(p)} className="text-left p-2 rounded-lg bg-[#23282f]/80 hover:bg-[#2b3139]/90 border border-[#2c323a] hover:border-sky-500/40 transition-all cursor-pointer group">
+                  <div className="text-xs font-semibold text-zinc-200 group-hover:text-sky-300">{p.label}</div>
+                  <div className="text-[10px] font-mono text-sky-400/90">{p.badge}</div>
                 </button>
               ))}
             </div>
           </div>
 
           {/* Card 3: Freestream */}
-          <div className="bg-[#0b101e] border border-slate-800/90 rounded-xl p-3.5 space-y-3">
+          <div className="bg-[#1c2026] border border-[#2c323a] rounded-xl p-3.5 space-y-3">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5"><Sliders className="w-3.5 h-3.5" /> 3. Freestream & ISA</span>
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-900 text-slate-300 border border-slate-800">V∞ = {aero.velocity.toFixed(1)} m/s</span>
+              <span className="text-xs font-bold uppercase tracking-wider text-sky-400 flex items-center gap-1.5"><Sliders className="w-3.5 h-3.5" /> 3. Freestream & ISA</span>
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#23282f] text-zinc-300 border border-[#2c323a]">V∞ = {aero.velocity.toFixed(1)} m/s</span>
             </div>
             <div>
               <div className="flex justify-between text-xs mb-1">
-                <span className="text-slate-300">Mach (M∞)</span>
-                <span className="font-mono font-bold text-cyan-400">M {mach.toFixed(2)} <span className="text-[10px] text-slate-400">({aero.regimeLabel.split(' ')[0]})</span></span>
+                <span className="text-zinc-300">Mach (M∞)</span>
+                <span className="font-mono font-bold text-sky-400">M {mach.toFixed(2)} <span className="text-[10px] text-zinc-400">({aero.regimeLabel.split(' ')[0]})</span></span>
               </div>
-              <input type="range" min="0.05" max="2.5" step="0.01" value={mach} onChange={(e) => setMach(parseFloat(e.target.value))} className="w-full accent-cyan-400 h-1.5 bg-slate-800 rounded-lg cursor-pointer" />
+              <input type="range" min="0.05" max="2.5" step="0.01" value={mach} onChange={(e) => setMach(parseFloat(e.target.value))} className="w-full accent-sky-400 h-1.5 bg-[#2b3139] rounded-lg cursor-pointer" />
             </div>
             <div>
               <div className="flex justify-between text-xs mb-1">
-                <span className="text-slate-300">Angle of Attack (α)</span>
-                <span className="font-mono font-bold text-cyan-400">{aoa.toFixed(1)}°{aero.hasModel && aero.stallSigma > 0.5 && <span className="ml-1 text-[10px] text-rose-400">STALLED</span>}</span>
+                <span className="text-zinc-300">Angle of Attack (α)</span>
+                <span className="font-mono font-bold text-sky-400">{aoa.toFixed(1)}°{aero.hasModel && aero.stallSigma > 0.5 && <span className="ml-1 text-[10px] text-rose-400">STALLED</span>}</span>
               </div>
-              <input type="range" min="-6" max="22" step="0.5" value={aoa} onChange={(e) => setAoa(parseFloat(e.target.value))} className="w-full accent-cyan-400 h-1.5 bg-slate-800 rounded-lg cursor-pointer" />
+              <input type="range" min="-6" max="22" step="0.5" value={aoa} onChange={(e) => setAoa(parseFloat(e.target.value))} className="w-full accent-sky-400 h-1.5 bg-[#2b3139] rounded-lg cursor-pointer" />
             </div>
             <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <div className="flex justify-between text-[11px] mb-1"><span className="text-slate-400">Sideslip (β)</span><span className="font-mono text-slate-200">{sideslip.toFixed(1)}°</span></div>
-                <input type="range" min="-12" max="12" step="0.5" value={sideslip} onChange={(e) => setSideslip(parseFloat(e.target.value))} className="w-full accent-cyan-400 h-1.5 bg-slate-800 rounded-lg cursor-pointer" />
+                <div className="flex justify-between text-[11px] mb-1"><span className="text-zinc-400">Sideslip (β)</span><span className="font-mono text-zinc-200">{sideslip.toFixed(1)}°</span></div>
+                <input type="range" min="-12" max="12" step="0.5" value={sideslip} onChange={(e) => setSideslip(parseFloat(e.target.value))} className="w-full accent-sky-400 h-1.5 bg-[#2b3139] rounded-lg cursor-pointer" />
               </div>
               <div>
-                <div className="flex justify-between text-[11px] mb-1"><span className="text-slate-400">Altitude</span><span className="font-mono text-slate-200">{altitude.toLocaleString()} m</span></div>
-                <input type="range" min="0" max="20000" step="250" value={altitude} onChange={(e) => setAltitude(parseFloat(e.target.value))} className="w-full accent-cyan-400 h-1.5 bg-slate-800 rounded-lg cursor-pointer" />
+                <div className="flex justify-between text-[11px] mb-1"><span className="text-zinc-400">Altitude</span><span className="font-mono text-zinc-200">{altitude.toLocaleString()} m</span></div>
+                <input type="range" min="0" max="20000" step="250" value={altitude} onChange={(e) => setAltitude(parseFloat(e.target.value))} className="w-full accent-sky-400 h-1.5 bg-[#2b3139] rounded-lg cursor-pointer" />
               </div>
             </div>
             <div className="grid grid-cols-3 gap-1.5 pt-1">
@@ -4638,24 +4638,24 @@ export default function App() {
                 ['DYN. PRESS q', `${(aero.dynamicPressure / 1000).toFixed(2)} kPa`],
                 ['Re (c_ref)', aero.reynolds.toExponential(2)]
               ].map(([k, v], i) => (
-                <div key={k} className={`bg-slate-950/80 border rounded-lg p-2 ${i === 5 ? 'border-cyan-500/30' : 'border-slate-800/80'}`}>
-                  <div className={`text-[10px] ${i === 5 ? 'text-cyan-400' : 'text-slate-400'}`}>{k}</div>
-                  <div className={`text-xs font-mono font-semibold ${i === 5 ? 'text-cyan-300' : 'text-slate-200'}`}>{v}</div>
+                <div key={k} className={`bg-[#16191d]/80 border rounded-lg p-2 ${i === 5 ? 'border-sky-500/30' : 'border-[#2c323a]'}`}>
+                  <div className={`text-[10px] ${i === 5 ? 'text-sky-400' : 'text-zinc-400'}`}>{k}</div>
+                  <div className={`text-xs font-mono font-semibold ${i === 5 ? 'text-sky-300' : 'text-zinc-200'}`}>{v}</div>
                 </div>
               ))}
             </div>
           </div>
 
           {/* Card 4: Mesh */}
-          <div className="bg-[#0b101e] border border-slate-800/90 rounded-xl p-3.5 space-y-2.5">
+          <div className="bg-[#1c2026] border border-[#2c323a] rounded-xl p-3.5 space-y-2.5">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5"><Layers className="w-3.5 h-3.5" /> 4. Fluent Mesh & y⁺</span>
-              <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/30">~{aero.meshSpec.estMin} min</span>
+              <span className="text-xs font-bold uppercase tracking-wider text-sky-400 flex items-center gap-1.5"><Layers className="w-3.5 h-3.5" /> 4. Fluent Mesh & y⁺</span>
+              <span className="text-[10px] font-mono text-sky-400 bg-sky-500/10 px-2 py-0.5 rounded border border-sky-500/30">~{aero.meshSpec.estMin} min</span>
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="text-[11px] text-slate-400 block mb-1">Target Wall y⁺</label>
-                <select value={targetYPlus} onChange={(e) => setTargetYPlus(parseFloat(e.target.value))} className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1.5 text-xs font-mono text-white">
+                <label className="text-[11px] text-zinc-400 block mb-1">Target Wall y⁺</label>
+                <select value={targetYPlus} onChange={(e) => setTargetYPlus(parseFloat(e.target.value))} className="w-full bg-[#23282f] border border-[#2c323a] rounded-lg px-2 py-1.5 text-xs font-mono text-white">
                   <option value={0.8}>y⁺ = 0.8</option>
                   <option value={1.0}>y⁺ = 1.0 (SST)</option>
                   <option value={5.0}>y⁺ = 5.0</option>
@@ -4663,8 +4663,8 @@ export default function App() {
                 </select>
               </div>
               <div>
-                <label className="text-[11px] text-slate-400 block mb-1">Turbulence</label>
-                <select value={turbulence} onChange={(e) => setTurbulence(e.target.value)} className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1.5 text-xs font-mono text-white">
+                <label className="text-[11px] text-zinc-400 block mb-1">Turbulence</label>
+                <select value={turbulence} onChange={(e) => setTurbulence(e.target.value)} className="w-full bg-[#23282f] border border-[#2c323a] rounded-lg px-2 py-1.5 text-xs font-mono text-white">
                   <option value="k-omega-sst">k-ω SST</option>
                   <option value="spalart-allmaras">Spalart-Allmaras</option>
                   <option value="k-epsilon-realizable">Realizable k-ε</option>
@@ -4673,16 +4673,16 @@ export default function App() {
             </div>
             <div className="grid grid-cols-4 gap-1">
               {['coarse', 'medium', 'fine', 'ultra'].map((d) => (
-                <button key={d} onClick={() => setMeshDensity(d)} className={`py-1.5 rounded text-[11px] font-mono uppercase cursor-pointer border ${meshDensity === d ? 'bg-cyan-500/20 border-cyan-400 text-cyan-300 font-bold' : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'}`}>{d}</button>
+                <button key={d} onClick={() => setMeshDensity(d)} className={`py-1.5 rounded text-[11px] font-mono uppercase cursor-pointer border ${meshDensity === d ? 'bg-sky-500/20 border-sky-400 text-sky-300 font-bold' : 'bg-[#23282f] border-[#2c323a] text-zinc-400 hover:text-zinc-200'}`}>{d}</button>
               ))}
             </div>
-            <div className="bg-slate-950/90 border border-slate-800 rounded-lg p-2.5 flex items-center justify-between">
+            <div className="bg-[#16191d]/90 border border-[#2c323a] rounded-lg p-2.5 flex items-center justify-between">
               <div>
-                <div className="text-[10px] text-slate-400 uppercase">1st layer Δy₁</div>
-                <div className="text-sm font-mono font-bold text-cyan-300">{aero.firstLayerHeightUm.toFixed(2)} µm <span className="text-[11px] font-normal text-slate-400">({prismLayers} layers · {aero.totalBLThicknessMm.toFixed(1)} mm)</span></div>
+                <div className="text-[10px] text-zinc-400 uppercase">1st layer Δy₁</div>
+                <div className="text-sm font-mono font-bold text-sky-300">{aero.firstLayerHeightUm.toFixed(2)} µm <span className="text-[11px] font-normal text-zinc-400">({prismLayers} layers · {aero.totalBLThicknessMm.toFixed(1)} mm)</span></div>
               </div>
               <div className="text-right">
-                <div className="text-[10px] text-slate-400 uppercase">Poly-Hexcore</div>
+                <div className="text-[10px] text-zinc-400 uppercase">Poly-Hexcore</div>
                 <div className="text-xs font-mono font-semibold text-white">{(aero.totalCells / 1e6).toFixed(2)}M</div>
               </div>
             </div>
@@ -4692,7 +4692,7 @@ export default function App() {
         {/* CENTER: VIEWPORT */}
         <main className="lg:col-span-6 flex flex-col gap-3 max-h-[calc(100vh-76px)] min-h-0">
           <div
-            className="relative flex-1 min-h-[440px] bg-[#1d2433] border border-slate-800/90 rounded-xl overflow-hidden shadow-xl"
+            className="relative flex-1 min-h-[440px] bg-[#1b1e23] border border-[#2c323a] rounded-xl overflow-hidden shadow-xl"
             onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
             onDragLeave={() => setDragOver(false)}
             onDrop={onDrop}
@@ -4709,46 +4709,46 @@ export default function App() {
             <div ref={labelRefs.res} className="absolute left-0 top-0 pointer-events-none text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-950/80 border border-sky-500/50 text-sky-300 whitespace-nowrap" style={{ display: 'none' }}>
               RESULTANT {aero.hasModel ? (aero.resultantForceN / 1000).toFixed(2) : '—'} kN
             </div>
-            <div ref={labelRefs.wind} className="absolute left-0 top-0 pointer-events-none text-[10px] font-mono text-slate-300 whitespace-nowrap" style={{ display: 'none' }}>
+            <div ref={labelRefs.wind} className="absolute left-0 top-0 pointer-events-none text-[10px] font-mono text-zinc-300 whitespace-nowrap" style={{ display: 'none' }}>
               V∞ {aero.velocity.toFixed(0)} m/s →
             </div>
 
             {/* toolbar */}
             <div className="absolute top-3 left-3 right-3 flex flex-wrap items-start justify-between gap-2 z-10 pointer-events-none">
-              <div className="flex items-center gap-1 bg-slate-950/85 backdrop-blur-md border border-slate-700/80 rounded-lg p-1 pointer-events-auto shadow-lg">
+              <div className="flex items-center gap-1 bg-[#16191d]/85 backdrop-blur-md border border-[#3a414a] rounded-lg p-1 pointer-events-auto shadow-lg">
                 {[{ id: 'cp', label: 'Pressure Cp' }, { id: 'cf', label: 'Wall Shear Cf' }, { id: 'mesh', label: 'Mesh' }, { id: 'cad', label: 'Solid' }].map((m) => (
-                  <button key={m.id} onClick={() => setViewMode(m.id)} className={`px-2.5 py-1 rounded text-xs font-medium cursor-pointer ${viewMode === m.id ? 'bg-cyan-500 text-slate-950 font-bold' : 'text-slate-300 hover:text-white'}`}>{m.label}</button>
+                  <button key={m.id} onClick={() => setViewMode(m.id)} className={`px-2.5 py-1 rounded text-xs font-medium cursor-pointer ${viewMode === m.id ? 'bg-sky-500 text-zinc-950 font-bold' : 'text-zinc-300 hover:text-white'}`}>{m.label}</button>
                 ))}
               </div>
-              <div className="flex flex-wrap items-center gap-1 bg-slate-950/85 backdrop-blur-md border border-slate-700/80 rounded-lg p-1 pointer-events-auto shadow-lg">
-                {layerBtn(showStreamlines, setShowStreamlines, 'Streamlines', 'bg-emerald-500/25 text-emerald-300 border-emerald-500/50')}
-                {layerBtn(showVortices, setShowVortices, 'Tip Vortices', 'bg-cyan-500/25 text-cyan-300 border-cyan-500/50')}
-                {layerBtn(showForces, setShowForces, 'Lift/Drag Forces', 'bg-amber-500/25 text-amber-300 border-amber-500/50')}
-                {layerBtn(showLift, setShowLift, 'Lift Distribution', 'bg-green-500/25 text-green-300 border-green-500/50')}
-                {layerBtn(showDrag, setShowDrag, 'Drag & Downwash', 'bg-rose-500/25 text-rose-300 border-rose-500/50')}
-                {layerBtn(showOil, setShowOil, 'Oil Flow', 'bg-slate-600/40 text-white border-slate-500')}
-                {layerBtn(animateFlow, setAnimateFlow, 'Animate', 'bg-slate-600/40 text-white border-slate-500')}
-                {layerBtn(showGrid, setShowGrid, 'Grid', 'bg-slate-600/40 text-white border-slate-500')}
-                <span className="text-slate-700 px-0.5">|</span>
+              <div className="flex flex-wrap items-center gap-1 bg-[#16191d]/85 backdrop-blur-md border border-[#3a414a] rounded-lg p-1 pointer-events-auto shadow-lg">
+                {layerBtn(showStreamlines, setShowStreamlines, 'Streamlines', 'bg-sky-500/15 text-sky-300 border-sky-500/40')}
+                {layerBtn(showVortices, setShowVortices, 'Tip Vortices', 'bg-sky-500/15 text-sky-300 border-sky-500/40')}
+                {layerBtn(showForces, setShowForces, 'Lift/Drag Forces', 'bg-sky-500/15 text-sky-300 border-sky-500/40')}
+                {layerBtn(showLift, setShowLift, 'Lift Distribution', 'bg-sky-500/15 text-sky-300 border-sky-500/40')}
+                {layerBtn(showDrag, setShowDrag, 'Drag & Downwash', 'bg-sky-500/15 text-sky-300 border-sky-500/40')}
+                {layerBtn(showOil, setShowOil, 'Oil Flow', 'bg-sky-500/15 text-sky-300 border-sky-500/40')}
+                {layerBtn(animateFlow, setAnimateFlow, 'Animate', 'bg-sky-500/15 text-sky-300 border-sky-500/40')}
+                {layerBtn(showGrid, setShowGrid, 'Grid', 'bg-sky-500/15 text-sky-300 border-sky-500/40')}
+                <span className="text-zinc-700 px-0.5">|</span>
                 {['iso', 'side', 'front', 'top'].map((p) => (
-                  <button key={p} onClick={() => fitCamera(p)} className="px-1.5 py-1 rounded text-[11px] font-mono text-slate-300 hover:text-cyan-300 cursor-pointer capitalize">{p}</button>
+                  <button key={p} onClick={() => fitCamera(p)} className="px-1.5 py-1 rounded text-[11px] font-mono text-zinc-300 hover:text-sky-300 cursor-pointer capitalize">{p}</button>
                 ))}
               </div>
             </div>
 
             {/* empty / loading states */}
             {!model && !loading && (
-              <div className={`absolute inset-0 flex items-center justify-center p-6 ${dragOver ? 'bg-cyan-500/10' : ''}`}>
-                <button onClick={() => fileInputRef.current?.click()} className="pointer-events-auto max-w-sm text-center rounded-2xl border-2 border-dashed border-slate-600 hover:border-cyan-400 bg-slate-950/60 px-8 py-10 cursor-pointer transition-all">
-                  <Upload className="w-10 h-10 mx-auto text-cyan-400 mb-3" />
+              <div className={`absolute inset-0 flex items-center justify-center p-6 ${dragOver ? 'bg-sky-500/10' : ''}`}>
+                <button onClick={() => fileInputRef.current?.click()} className="pointer-events-auto max-w-sm text-center rounded-2xl border-2 border-dashed border-[#454c56] hover:border-sky-400 bg-[#16191d]/60 px-8 py-10 cursor-pointer transition-all">
+                  <Upload className="w-10 h-10 mx-auto text-sky-400 mb-3" />
                   <div className="text-sm font-bold text-white">Drop your aircraft here</div>
-                  <div className="text-xs text-slate-400 mt-1.5 leading-relaxed">STL, OBJ or PLY. The full mesh is rendered, auto-oriented into the wind, and analysed for pressure, streamlines, lift and drag.</div>
+                  <div className="text-xs text-zinc-400 mt-1.5 leading-relaxed">STL, OBJ or PLY. The full mesh is rendered, auto-oriented into the wind, and analysed for pressure, streamlines, lift and drag.</div>
                 </button>
               </div>
             )}
             {loading && (
-              <div className="absolute inset-0 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm z-20">
-                <div className="flex items-center gap-3 px-4 py-3 rounded-xl bg-slate-900 border border-cyan-500/40 text-sm text-cyan-200">
+              <div className="absolute inset-0 flex items-center justify-center bg-[#16191d]/60 backdrop-blur-sm z-20">
+                <div className="flex items-center gap-3 px-4 py-3 rounded-xl bg-[#23282f] border border-sky-500/40 text-sm text-sky-200">
                   <Loader className="w-4 h-4 animate-spin" /> {loading.stage}
                 </div>
               </div>
@@ -4756,36 +4756,36 @@ export default function App() {
 
             {/* bottom HUD */}
             <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-end justify-between gap-2 pointer-events-none">
-              <div className="bg-slate-950/85 backdrop-blur-md border border-slate-700/80 rounded-lg px-3 py-2 pointer-events-auto shadow-lg">
-                <div className="text-[10px] font-mono text-slate-300 mb-1">
+              <div className="bg-[#16191d]/85 backdrop-blur-md border border-[#3a414a] rounded-lg px-3 py-2 pointer-events-auto shadow-lg">
+                <div className="text-[10px] font-mono text-zinc-300 mb-1">
                   {viewMode === 'cf' ? 'SKIN FRICTION Cf (relative) · separation in blue' : viewMode === 'cp' ? 'SURFACE PRESSURE COEFFICIENT Cp' : 'SURFACE (solid / mesh view)'}
                 </div>
                 <div className="w-60 h-2 rounded-full" style={{ background: TURBO_CSS }} />
-                <div className="flex justify-between text-[10px] font-mono text-slate-400 mt-1">
+                <div className="flex justify-between text-[10px] font-mono text-zinc-400 mt-1">
                   {viewMode === 'cp' ? (<><span>{cpMinLegend.toFixed(2)} suction</span><span>0</span><span>{cpMaxLegend.toFixed(2)} stag.</span></>) : viewMode === 'cf' ? (<><span>low</span><span>Re {aero.reynolds.toExponential(1)}</span><span>high</span></>) : (<><span>slow</span><span>V∞</span><span>fast</span></>)}
                 </div>
                 {flowStats && an && (showStreamlines || showVortices) && (
                   <div className="mt-1.5">
                     <div className="w-60 h-1.5 rounded-full" style={{ background: STREAM_CSS }} />
-                    <div className="flex justify-between text-[9px] font-mono text-slate-500 mt-0.5 w-60">
+                    <div className="flex justify-between text-[9px] font-mono text-zinc-500 mt-0.5 w-60">
                       <span>slower</span><span>streamlines |V| vs V∞</span><span>faster</span>
                     </div>
-                    <div className="text-[9px] font-mono text-slate-600">{flowStats.lines} lines · {flowStats.ms} ms</div>
+                    <div className="text-[9px] font-mono text-zinc-600">{flowStats.lines} lines · {flowStats.ms} ms</div>
                   </div>
                 )}
               </div>
-              <div className="bg-slate-950/85 backdrop-blur-md border border-slate-700/80 rounded-lg px-3 py-2 text-[11px] font-mono text-slate-300 pointer-events-auto min-w-[250px] shadow-lg">
-                <div className="flex items-center justify-between text-[10px] text-slate-400 mb-1">
-                  <span className="text-amber-300 font-semibold">DRAG BREAKDOWN</span>
-                  <span className="text-cyan-300">x_cp {aero.hasModel ? (aero.xCpFraction * 100).toFixed(1) : '—'}% MAC</span>
+              <div className="bg-[#16191d]/85 backdrop-blur-md border border-[#3a414a] rounded-lg px-3 py-2 text-[11px] font-mono text-zinc-300 pointer-events-auto min-w-[250px] shadow-lg">
+                <div className="flex items-center justify-between text-[10px] text-zinc-400 mb-1">
+                  <span className="text-sky-300 font-semibold">DRAG BREAKDOWN</span>
+                  <span className="text-sky-300">x_cp {aero.hasModel ? (aero.xCpFraction * 100).toFixed(1) : '—'}% MAC</span>
                 </div>
-                <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden flex border border-slate-800">
-                  <div style={{ width: `${aero.hasModel ? aero.skinFrictionPct : 0}%` }} className="bg-cyan-400" />
+                <div className="w-full h-2 rounded-full bg-[#23282f] overflow-hidden flex border border-[#2c323a]">
+                  <div style={{ width: `${aero.hasModel ? aero.skinFrictionPct : 0}%` }} className="bg-sky-400" />
                   <div style={{ width: `${aero.hasModel ? aero.inducedDragPct : 0}%` }} className="bg-amber-400" />
                   <div style={{ width: `${aero.hasModel ? aero.waveDragPct : 0}%` }} className="bg-rose-500" />
                 </div>
-                <div className="flex justify-between text-[9px] mt-1 text-slate-400">
-                  <span className="text-cyan-300">Parasite {aero.hasModel ? aero.skinFrictionPct : 0}%</span>
+                <div className="flex justify-between text-[9px] mt-1 text-zinc-400">
+                  <span className="text-sky-300">Parasite {aero.hasModel ? aero.skinFrictionPct : 0}%</span>
                   <span className="text-amber-300">Induced {aero.hasModel ? aero.inducedDragPct : 0}%</span>
                   <span className="text-rose-400">Wave {aero.hasModel ? aero.waveDragPct : 0}%</span>
                 </div>
@@ -4796,27 +4796,27 @@ export default function App() {
           {/* coefficient cards */}
           <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
             {[
-              { k: 'LIFT CL', v: dash(aero.CL), sub: aero.hasModel ? `${(aero.liftN / 1000).toFixed(2)} kN` : 'upload a model', c: 'text-cyan-400' },
+              { k: 'LIFT CL', v: dash(aero.CL), sub: aero.hasModel ? `${(aero.liftN / 1000).toFixed(2)} kN` : 'upload a model', c: 'text-sky-400' },
               { k: 'DRAG CD', v: dash(aero.CD, 4), sub: aero.hasModel ? `${(aero.dragN / 1000).toFixed(3)} kN` : '—', c: 'text-amber-300' },
-              { k: 'L/D', v: dash(aero.LD, 2), sub: aero.hasModel ? `e = ${aero.oswald.toFixed(2)}` : '—', c: 'text-emerald-300' },
-              { k: 'PITCH CM', v: dash(aero.CM), sub: aero.hasModel ? `SM ${(aero.staticMargin * 100).toFixed(0)}% MAC` : '—', c: 'text-slate-200' },
-              { k: 'INDUCED CDi', v: dash(aero.cdInduced, 4), sub: aero.hasModel ? `CD0 ${aero.cdParasitic.toFixed(4)}` : '—', c: 'text-cyan-300' },
+              { k: 'L/D', v: dash(aero.LD, 2), sub: aero.hasModel ? `e = ${aero.oswald.toFixed(2)}` : '—', c: 'text-sky-300' },
+              { k: 'PITCH CM', v: dash(aero.CM), sub: aero.hasModel ? `SM ${(aero.staticMargin * 100).toFixed(0)}% MAC` : '—', c: 'text-zinc-200' },
+              { k: 'INDUCED CDi', v: dash(aero.cdInduced, 4), sub: aero.hasModel ? `CD0 ${aero.cdParasitic.toFixed(4)}` : '—', c: 'text-sky-300' },
               { k: 'WAVE CDw', v: dash(aero.cdWave, 4), sub: aero.hasModel ? (mach > aero.geom.critMach ? 'shock active' : `Mcrit ${aero.geom.critMach.toFixed(2)}`) : '—', c: 'text-rose-400' }
             ].map((card) => (
-              <div key={card.k} className="bg-[#0b101e] border border-slate-800/90 rounded-xl p-2.5">
-                <div className="text-[10px] font-mono text-slate-400">{card.k}</div>
+              <div key={card.k} className="bg-[#1c2026] border border-[#2c323a] rounded-xl p-2.5">
+                <div className="text-[10px] font-mono text-zinc-400">{card.k}</div>
                 <div className={`text-lg font-mono font-bold mt-0.5 ${card.c}`}>{card.v}</div>
-                <div className="text-[10px] font-mono text-slate-500">{card.sub}</div>
+                <div className="text-[10px] font-mono text-zinc-500">{card.sub}</div>
               </div>
             ))}
           </div>
         </main>
 
         {/* RIGHT PANEL */}
-        <section className="lg:col-span-3 bg-[#0b101e] border border-slate-800/90 rounded-xl flex flex-col overflow-hidden max-h-[calc(100vh-76px)] min-h-[500px]">
-          <div className="grid grid-cols-3 border-b border-slate-800 bg-slate-950/60 p-1 gap-1">
+        <section className="lg:col-span-3 bg-[#1c2026] border border-[#2c323a] rounded-xl flex flex-col overflow-hidden max-h-[calc(100vh-76px)] min-h-[500px]">
+          <div className="grid grid-cols-3 border-b border-[#2c323a] bg-[#16191d]/60 p-1 gap-1">
             {[{ id: 'charts', icon: Activity, label: 'Loads & Polars' }, { id: 'mcp', icon: Sparkles, label: 'MCP Agent' }, { id: 'code', icon: FileCode, label: 'Run CFD' }].map((tb) => (
-              <button key={tb.id} onClick={() => setRightTab(tb.id)} className={`flex items-center justify-center gap-1.5 py-2 rounded-lg text-[11px] font-semibold cursor-pointer ${rightTab === tb.id ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/40' : 'text-slate-400 hover:text-slate-200'}`}>
+              <button key={tb.id} onClick={() => setRightTab(tb.id)} className={`flex items-center justify-center gap-1.5 py-2 rounded-lg text-[11px] font-semibold cursor-pointer ${rightTab === tb.id ? 'bg-sky-500/15 text-sky-300 border border-sky-500/40' : 'text-zinc-400 hover:text-zinc-200'}`}>
                 <tb.icon className="w-3.5 h-3.5" /> {tb.label}
               </button>
             ))}
@@ -4824,107 +4824,107 @@ export default function App() {
 
           {rightTab === 'charts' && (
             <div className="flex-1 overflow-y-auto p-3 space-y-3">
-              {!aero.hasModel && <div className="text-xs text-slate-400 p-3 border border-dashed border-slate-700 rounded-lg">Upload a model to compute lift curves, drag polars and load distributions.</div>}
+              {!aero.hasModel && <div className="text-xs text-zinc-400 p-3 border border-dashed border-[#3a414a] rounded-lg">Upload a model to compute lift curves, drag polars and load distributions.</div>}
               {aero.hasModel && (<>
-                <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+                <div className="bg-[#16191d]/70 border border-[#2c323a] rounded-xl p-3">
                   <div className="flex items-center justify-between mb-2">
-                    <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5"><Gauge className="w-3.5 h-3.5 text-cyan-400" /> Lift curve & L/D vs α</span>
+                    <span className="text-xs font-bold text-zinc-200 flex items-center gap-1.5"><Gauge className="w-3.5 h-3.5 text-sky-400" /> Lift curve & L/D vs α</span>
                     <span className="text-[10px] font-mono text-rose-300">stall ≈ {aero.aStallDeg.toFixed(1)}°</span>
                   </div>
                   <div className="h-44 w-full">
                     <ResponsiveContainer width="100%" height="100%">
                       <LineChart data={polarData} margin={{ left: -18, right: -10, top: 4 }}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                        <XAxis dataKey="aoa" stroke="#64748b" fontSize={10} />
-                        <YAxis yAxisId="cl" stroke="#22d3ee" fontSize={10} />
-                        <YAxis yAxisId="ld" orientation="right" stroke="#10b981" fontSize={10} />
+                        <CartesianGrid strokeDasharray="3 3" stroke="#2c323a" />
+                        <XAxis dataKey="aoa" stroke="#71717a" fontSize={10} />
+                        <YAxis yAxisId="cl" stroke="#38bdf8" fontSize={10} />
+                        <YAxis yAxisId="ld" orientation="right" stroke="#7dd3fc" fontSize={10} />
                         <Tooltip contentStyle={tooltipStyle} />
                         <Legend wrapperStyle={{ fontSize: 10 }} />
-                        <ReferenceLine yAxisId="cl" x={Math.round(aoa)} stroke="#f59e0b" strokeDasharray="4 4" />
-                        <Line yAxisId="cl" type="monotone" dataKey="CL" stroke="#22d3ee" dot={false} strokeWidth={2} />
-                        <Line yAxisId="ld" type="monotone" dataKey="LD" name="L/D" stroke="#10b981" dot={false} strokeWidth={1.8} />
+                        <ReferenceLine yAxisId="cl" x={Math.round(aoa)} stroke="#a1a1aa" strokeDasharray="4 4" />
+                        <Line yAxisId="cl" type="monotone" dataKey="CL" stroke="#38bdf8" dot={false} strokeWidth={2} />
+                        <Line yAxisId="ld" type="monotone" dataKey="LD" name="L/D" stroke="#7dd3fc" dot={false} strokeWidth={1.8} />
                       </LineChart>
                     </ResponsiveContainer>
                   </div>
                 </div>
 
-                <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+                <div className="bg-[#16191d]/70 border border-[#2c323a] rounded-xl p-3">
                   <div className="flex items-center justify-between mb-2">
-                    <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5"><Activity className="w-3.5 h-3.5 text-amber-400" /> Drag polar CL vs CD</span>
-                    <span className="text-[10px] font-mono text-amber-300">max L/D {Math.max(...polarData.map((p) => p.LD)).toFixed(1)}</span>
+                    <span className="text-xs font-bold text-zinc-200 flex items-center gap-1.5"><Activity className="w-3.5 h-3.5 text-sky-400" /> Drag polar CL vs CD</span>
+                    <span className="text-[10px] font-mono text-sky-300">max L/D {Math.max(...polarData.map((p) => p.LD)).toFixed(1)}</span>
                   </div>
                   <div className="h-40 w-full">
                     <ResponsiveContainer width="100%" height="100%">
                       <LineChart data={polarData} margin={{ left: -18, right: 6, top: 4 }}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                        <XAxis dataKey="CD" type="number" domain={[0, 'auto']} stroke="#64748b" fontSize={10} tickFormatter={(v) => v.toFixed(2)} />
-                        <YAxis dataKey="CL" stroke="#64748b" fontSize={10} />
+                        <CartesianGrid strokeDasharray="3 3" stroke="#2c323a" />
+                        <XAxis dataKey="CD" type="number" domain={[0, 'auto']} stroke="#71717a" fontSize={10} tickFormatter={(v) => v.toFixed(2)} />
+                        <YAxis dataKey="CL" stroke="#71717a" fontSize={10} />
                         <Tooltip contentStyle={tooltipStyle} />
-                        <ReferenceLine y={+aero.CL.toFixed(3)} stroke="#f59e0b" strokeDasharray="4 4" />
-                        <Line type="monotone" dataKey="CL" stroke="#fbbf24" dot={false} strokeWidth={2} />
+                        <ReferenceLine y={+aero.CL.toFixed(3)} stroke="#a1a1aa" strokeDasharray="4 4" />
+                        <Line type="monotone" dataKey="CL" stroke="#38bdf8" dot={false} strokeWidth={2} />
                       </LineChart>
                     </ResponsiveContainer>
                   </div>
                 </div>
 
-                <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+                <div className="bg-[#16191d]/70 border border-[#2c323a] rounded-xl p-3">
                   <div className="flex items-center justify-between mb-2">
-                    <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5"><Wind className="w-3.5 h-3.5 text-emerald-400" /> Spanwise lift c·cl/c̄ & drag</span>
-                    <span className="text-[10px] font-mono text-cyan-400">e = {aero.oswald.toFixed(2)}</span>
+                    <span className="text-xs font-bold text-zinc-200 flex items-center gap-1.5"><Wind className="w-3.5 h-3.5 text-sky-400" /> Spanwise lift c·cl/c̄ & drag</span>
+                    <span className="text-[10px] font-mono text-sky-400">e = {aero.oswald.toFixed(2)}</span>
                   </div>
                   <div className="h-40 w-full">
                     <ResponsiveContainer width="100%" height="100%">
                       <LineChart data={spanwiseData} margin={{ left: -18, right: 6, top: 4 }}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                        <XAxis dataKey="eta" type="number" domain={[-1, 1]} stroke="#64748b" fontSize={10} />
-                        <YAxis stroke="#64748b" fontSize={10} />
+                        <CartesianGrid strokeDasharray="3 3" stroke="#2c323a" />
+                        <XAxis dataKey="eta" type="number" domain={[-1, 1]} stroke="#71717a" fontSize={10} />
+                        <YAxis stroke="#71717a" fontSize={10} />
                         <Tooltip contentStyle={tooltipStyle} />
                         <Legend wrapperStyle={{ fontSize: 10 }} />
-                        <Line type="monotone" dataKey="LocalCL" name="Your model" stroke="#22d3ee" dot={false} strokeWidth={2.2} />
-                        <Line type="monotone" dataKey="EllipticalCL" name="Elliptic" stroke="#10b981" strokeDasharray="4 4" dot={false} strokeWidth={1.5} />
-                        <Line type="monotone" dataKey="LocalCD" name="10× induced cd·c" stroke="#f43f5e" dot={false} strokeWidth={1.6} />
+                        <Line type="monotone" dataKey="LocalCL" name="Your model" stroke="#38bdf8" dot={false} strokeWidth={2.2} />
+                        <Line type="monotone" dataKey="EllipticalCL" name="Elliptic" stroke="#93c5fd" strokeDasharray="4 4" dot={false} strokeWidth={1.5} />
+                        <Line type="monotone" dataKey="LocalCD" name="10× induced cd·c" stroke="#a1a1aa" dot={false} strokeWidth={1.6} />
                       </LineChart>
                     </ResponsiveContainer>
                   </div>
                 </div>
 
-                <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+                <div className="bg-[#16191d]/70 border border-[#2c323a] rounded-xl p-3">
                   <div className="flex items-center justify-between mb-2">
-                    <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5"><Layers className="w-3.5 h-3.5 text-purple-400" /> Chordwise loading ΔCp(x/c)</span>
-                    <span className="text-[10px] font-mono text-purple-300">η = 0.2 / 0.55 / 0.88</span>
+                    <span className="text-xs font-bold text-zinc-200 flex items-center gap-1.5"><Layers className="w-3.5 h-3.5 text-sky-400" /> Chordwise loading ΔCp(x/c)</span>
+                    <span className="text-[10px] font-mono text-sky-300">η = 0.2 / 0.55 / 0.88</span>
                   </div>
                   <div className="h-40 w-full">
                     <ResponsiveContainer width="100%" height="100%">
                       <LineChart data={chordwiseData} margin={{ left: -18, right: 6, top: 4 }}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                        <XAxis dataKey="xc" type="number" domain={[0, 1]} stroke="#64748b" fontSize={10} />
-                        <YAxis stroke="#64748b" fontSize={10} />
+                        <CartesianGrid strokeDasharray="3 3" stroke="#2c323a" />
+                        <XAxis dataKey="xc" type="number" domain={[0, 1]} stroke="#71717a" fontSize={10} />
+                        <YAxis stroke="#71717a" fontSize={10} />
                         <Tooltip contentStyle={tooltipStyle} />
                         <Legend wrapperStyle={{ fontSize: 10 }} />
-                        <Line type="monotone" dataKey="Root" stroke="#c084fc" dot={false} strokeWidth={2} />
+                        <Line type="monotone" dataKey="Root" stroke="#bae6fd" dot={false} strokeWidth={2} />
                         <Line type="monotone" dataKey="Mid" stroke="#38bdf8" dot={false} strokeWidth={2} />
-                        <Line type="monotone" dataKey="Tip" stroke="#f59e0b" dot={false} strokeWidth={2} />
+                        <Line type="monotone" dataKey="Tip" stroke="#0284c7" dot={false} strokeWidth={2} />
                       </LineChart>
                     </ResponsiveContainer>
                   </div>
                 </div>
 
-                <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+                <div className="bg-[#16191d]/70 border border-[#2c323a] rounded-xl p-3">
                   <div className="flex items-center justify-between mb-2">
-                    <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5"><Terminal className="w-3.5 h-3.5 text-slate-400" /> Fluent residual preview</span>
-                    <span className="text-[10px] font-mono text-slate-500">synthetic</span>
+                    <span className="text-xs font-bold text-zinc-200 flex items-center gap-1.5"><Terminal className="w-3.5 h-3.5 text-zinc-400" /> Fluent residual preview</span>
+                    <span className="text-[10px] font-mono text-zinc-500">synthetic</span>
                   </div>
                   <div className="h-32 w-full">
                     <ResponsiveContainer width="100%" height="100%">
                       <LineChart data={residualHistory} margin={{ left: -18, right: 6, top: 4 }}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                        <XAxis dataKey="iter" stroke="#64748b" fontSize={10} />
-                        <YAxis domain={[-6.5, 0]} stroke="#64748b" fontSize={10} />
-                        <ReferenceLine y={-4} stroke="#10b981" strokeDasharray="4 4" />
-                        <Line type="monotone" dataKey="Continuity" stroke="#22d3ee" dot={false} strokeWidth={1.5} isAnimationActive={false} />
-                        <Line type="monotone" dataKey="X-Velocity" stroke="#10b981" dot={false} strokeWidth={1.5} isAnimationActive={false} />
-                        <Line type="monotone" dataKey="Energy" stroke="#f59e0b" dot={false} strokeWidth={1.5} isAnimationActive={false} />
-                        <Line type="monotone" dataKey="k-omega" stroke="#a855f7" dot={false} strokeWidth={1.5} isAnimationActive={false} />
+                        <CartesianGrid strokeDasharray="3 3" stroke="#2c323a" />
+                        <XAxis dataKey="iter" stroke="#71717a" fontSize={10} />
+                        <YAxis domain={[-6.5, 0]} stroke="#71717a" fontSize={10} />
+                        <ReferenceLine y={-4} stroke="#52525b" strokeDasharray="4 4" />
+                        <Line type="monotone" dataKey="Continuity" stroke="#38bdf8" dot={false} strokeWidth={1.5} isAnimationActive={false} />
+                        <Line type="monotone" dataKey="X-Velocity" stroke="#7dd3fc" dot={false} strokeWidth={1.5} isAnimationActive={false} />
+                        <Line type="monotone" dataKey="Energy" stroke="#a1a1aa" dot={false} strokeWidth={1.5} isAnimationActive={false} />
+                        <Line type="monotone" dataKey="k-omega" stroke="#0284c7" dot={false} strokeWidth={1.5} isAnimationActive={false} />
                       </LineChart>
                     </ResponsiveContainer>
                   </div>
@@ -4935,55 +4935,55 @@ export default function App() {
 
           {rightTab === 'mcp' && (
             <div className="flex-1 flex flex-col overflow-hidden p-3 gap-3">
-              <div className="rounded-xl border border-emerald-500/40 bg-gradient-to-br from-emerald-500/10 to-cyan-500/5 p-3 space-y-2">
+              <div className="rounded-xl border border-sky-500/30 bg-sky-500/5 p-3 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <div className="text-xs font-bold text-emerald-300 flex items-center gap-1.5"><Gauge className="w-3.5 h-3.5" /> Envelope Audit</div>
-                    <div className="text-[10px] text-slate-400">5 automated checks → pass/fail scorecard + PDF</div>
+                    <div className="text-xs font-bold text-sky-300 flex items-center gap-1.5"><Gauge className="w-3.5 h-3.5" /> Envelope Audit</div>
+                    <div className="text-[10px] text-zinc-400">5 automated checks → pass/fail scorecard + PDF</div>
                   </div>
-                  <label className="text-[10px] text-slate-400 text-right">
+                  <label className="text-[10px] text-zinc-400 text-right">
                     CG (% MAC)
-                    <input value={auditCg} onChange={(e) => setAuditCg(e.target.value)} className="mt-0.5 w-16 block bg-slate-950 border border-slate-700 rounded px-1.5 py-1 text-[11px] font-mono text-white text-right" />
+                    <input value={auditCg} onChange={(e) => setAuditCg(e.target.value)} className="mt-0.5 w-16 block bg-[#16191d] border border-[#3a414a] rounded px-1.5 py-1 text-[11px] font-mono text-white text-right" />
                   </label>
                 </div>
-                <button onClick={runAudit} disabled={!an || auditState.running} className={`w-full flex items-center justify-center gap-2 py-2.5 rounded-lg font-bold text-xs cursor-pointer transition-all ${auditState.running ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40' : 'bg-gradient-to-r from-emerald-500 to-cyan-500 text-slate-950 hover:from-emerald-400 hover:to-cyan-400 disabled:opacity-40 disabled:cursor-not-allowed'}`}>
+                <button onClick={runAudit} disabled={!an || auditState.running} className={`w-full flex items-center justify-center gap-2 py-2.5 rounded-lg font-bold text-xs cursor-pointer transition-all ${auditState.running ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'bg-sky-400 text-zinc-950 hover:bg-sky-300 disabled:opacity-40 disabled:cursor-not-allowed'}`}>
                   {auditState.running ? (<><RefreshCw className="w-3.5 h-3.5 animate-spin" /> Auditing… step {Math.min(auditState.step + 1, 5)}/5</>) : (<><Play className="w-3.5 h-3.5 fill-current" /> Run Full Envelope Audit</>)}
                 </button>
-                <div className="text-[10px] text-slate-500 leading-snug">
+                <div className="text-[10px] text-zinc-500 leading-snug">
                   {an ? <>Set your real CG first: stability and crosswind results depend on it{an.ref ? ` (MAC ${(an.ref.c * metersPerUnit * 1000).toFixed(0)} mm, its LE ${((an.ref.xLEmac - an.bbox.min[0]) * metersPerUnit * 1000).toFixed(0)} mm behind the nose)` : ''}. Preliminary screening on the fast estimate, not a certification.</> : 'Upload a model to enable the audit.'}
                 </div>
               </div>
               <div className="space-y-1.5">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">Quick prompts</div>
+                <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-400">Quick prompts</div>
                 <div className="flex flex-wrap gap-1.5">
                   {['Cruise at Mach 0.78, 11 km, AoA 2.5 deg', 'Takeoff at Mach 0.2, sea level, AoA 8 deg', 'Crosswind check: sideslip 6, Mach 0.3', 'Run an envelope audit'].map((s) => (
-                    <button key={s} onClick={() => handleSendPrompt(s)} className="text-[11px] bg-slate-900 hover:bg-slate-800 text-cyan-300 border border-slate-800 hover:border-cyan-500/40 rounded-full px-2.5 py-1 cursor-pointer truncate max-w-full">"{s}"</button>
+                    <button key={s} onClick={() => handleSendPrompt(s)} className="text-[11px] bg-[#23282f] hover:bg-[#2b3139] text-sky-300 border border-[#2c323a] hover:border-sky-500/40 rounded-full px-2.5 py-1 cursor-pointer truncate max-w-full">"{s}"</button>
                   ))}
                 </div>
               </div>
-              <div className="flex-1 overflow-y-auto space-y-2.5 pr-1 bg-slate-950/60 border border-slate-800/80 rounded-lg p-3">
+              <div className="flex-1 overflow-y-auto space-y-2.5 pr-1 bg-[#16191d]/60 border border-[#2c323a] rounded-lg p-3">
                 {agentMessages.map((msg, idx) => (
-                  <div key={idx} className={`p-2.5 rounded-lg text-xs leading-relaxed ${msg.role === 'user' ? 'bg-cyan-500/15 border border-cyan-500/30 text-cyan-100 ml-6' : msg.kind === 'scorecard' ? (msg.audit.overall ? 'bg-emerald-950/40 border border-emerald-500/40 text-slate-200' : 'bg-rose-950/30 border border-rose-500/40 text-slate-200') : 'bg-slate-900/90 border border-slate-800 text-slate-200 mr-4'}`}>
-                    <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 mb-1">
-                      <span className="font-bold uppercase text-cyan-400">{msg.role === 'user' ? 'Engineer' : 'AeroFlow Agent'}</span>
+                  <div key={idx} className={`p-2.5 rounded-lg text-xs leading-relaxed ${msg.role === 'user' ? 'bg-sky-500/15 border border-sky-500/30 text-sky-100 ml-6' : msg.kind === 'scorecard' ? (msg.audit.overall ? 'bg-emerald-950/40 border border-emerald-500/40 text-zinc-200' : 'bg-rose-950/30 border border-rose-500/40 text-zinc-200') : 'bg-[#23282f]/90 border border-[#2c323a] text-zinc-200 mr-4'}`}>
+                    <div className="flex items-center justify-between text-[10px] font-mono text-zinc-400 mb-1">
+                      <span className="font-bold uppercase text-sky-400">{msg.role === 'user' ? 'Engineer' : 'AeroFlow Agent'}</span>
                       <span>{msg.time}</span>
                     </div>
                     {msg.kind === 'auditProgress' ? (
                       <div className="space-y-1.5">
-                        <div className="text-[11px] text-slate-300">Running the envelope audit on <span className="font-mono text-cyan-300">{cadFileName}</span> at M {msg.audit.condition.mach.toFixed(2)}, α {msg.audit.condition.aoa.toFixed(1)}°, CG {msg.audit.condition.cgPctMac}% MAC…</div>
+                        <div className="text-[11px] text-zinc-300">Running the envelope audit on <span className="font-mono text-sky-300">{cadFileName}</span> at M {msg.audit.condition.mach.toFixed(2)}, α {msg.audit.condition.aoa.toFixed(1)}°, CG {msg.audit.condition.cgPctMac}% MAC…</div>
                         {AUDIT_STEPS.map((st, k) => {
                           const step = msg.id === auditState.id ? auditState.step : AUDIT_STEPS.length;
                           const done = k < step, active = k === step && msg.id === auditState.id && auditState.running;
                           const res = msg.audit.results[k];
                           return (
-                            <div key={st.id} className={`flex items-start gap-2 rounded-md px-2 py-1.5 border ${done ? (res.pass ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-rose-500/30 bg-rose-500/5') : active ? 'border-amber-500/40 bg-amber-500/5' : 'border-slate-800'}`}>
+                            <div key={st.id} className={`flex items-start gap-2 rounded-md px-2 py-1.5 border ${done ? (res.pass ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-rose-500/30 bg-rose-500/5') : active ? 'border-amber-500/40 bg-amber-500/5' : 'border-[#2c323a]'}`}>
                               <span className="mt-0.5 shrink-0">
-                                {done ? (res.pass ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <X className="w-3.5 h-3.5 text-rose-400" />) : active ? <Loader className="w-3.5 h-3.5 text-amber-300 animate-spin" /> : <span className="block w-3.5 h-3.5 rounded-full border border-slate-600" />}
+                                {done ? (res.pass ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <X className="w-3.5 h-3.5 text-rose-400" />) : active ? <Loader className="w-3.5 h-3.5 text-sky-300 animate-spin" /> : <span className="block w-3.5 h-3.5 rounded-full border border-[#454c56]" />}
                               </span>
                               <div className="min-w-0">
-                                <div className={`text-[11px] font-semibold ${done ? 'text-slate-100' : 'text-slate-400'}`}>{k + 1}. {st.label}</div>
-                                {done && <div className="text-[10px] font-mono text-cyan-300">{res.value}</div>}
-                                {active && <div className="text-[10px] font-mono text-amber-300">calling {st.tool}…</div>}
+                                <div className={`text-[11px] font-semibold ${done ? 'text-zinc-100' : 'text-zinc-400'}`}>{k + 1}. {st.label}</div>
+                                {done && <div className="text-[10px] font-mono text-sky-300">{res.value}</div>}
+                                {active && <div className="text-[10px] font-mono text-sky-300">calling {st.tool}…</div>}
                               </div>
                             </div>
                           );
@@ -4995,27 +4995,27 @@ export default function App() {
                           <span className={`text-sm font-bold ${msg.audit.overall ? 'text-emerald-300' : 'text-rose-300'}`}>
                             {msg.audit.overall ? 'ALL CHECKS PASSED' : 'ATTENTION REQUIRED'}
                           </span>
-                          <span className="text-[11px] font-mono text-slate-300">{msg.audit.passed}/{msg.audit.total} PASS</span>
+                          <span className="text-[11px] font-mono text-zinc-300">{msg.audit.passed}/{msg.audit.total} PASS</span>
                         </div>
-                        <div className="text-[10px] font-mono text-slate-400">Engineering Scorecard · {msg.cadFileName} · M {msg.audit.condition.mach.toFixed(2)} · α {msg.audit.condition.aoa.toFixed(1)}° · {Math.round(msg.audit.condition.altitude).toLocaleString()} m · CG {msg.audit.condition.cgPctMac}% MAC</div>
-                        <div className="rounded-md border border-slate-800 overflow-hidden">
+                        <div className="text-[10px] font-mono text-zinc-400">Engineering Scorecard · {msg.cadFileName} · M {msg.audit.condition.mach.toFixed(2)} · α {msg.audit.condition.aoa.toFixed(1)}° · {Math.round(msg.audit.condition.altitude).toLocaleString()} m · CG {msg.audit.condition.cgPctMac}% MAC</div>
+                        <div className="rounded-md border border-[#2c323a] overflow-hidden">
                           {msg.audit.results.map((r, k) => (
-                            <div key={r.id} className={`px-2 py-1.5 ${k ? 'border-t border-slate-800' : ''}`}>
+                            <div key={r.id} className={`px-2 py-1.5 ${k ? 'border-t border-[#2c323a]' : ''}`}>
                               <div className="flex items-center justify-between gap-2">
-                                <span className="text-[11px] font-semibold text-slate-100">{k + 1}. {r.title}</span>
+                                <span className="text-[11px] font-semibold text-zinc-100">{k + 1}. {r.title}</span>
                                 <span className={`shrink-0 text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${r.pass ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'}`}>{r.pass ? 'PASS' : 'FAIL'}</span>
                               </div>
-                              <div className="text-[10px] font-mono text-cyan-300">{r.value}</div>
-                              <div className="text-[10px] text-slate-500">Criterion: {r.criterion}</div>
+                              <div className="text-[10px] font-mono text-sky-300">{r.value}</div>
+                              <div className="text-[10px] text-zinc-500">Criterion: {r.criterion}</div>
                               {!r.pass && <div className="text-[10px] text-rose-200">→ {r.details[0]}</div>}
-                              {r.pass && r.id === 'stability' && <div className="text-[10px] text-slate-400">→ {r.details[1]}</div>}
+                              {r.pass && r.id === 'stability' && <div className="text-[10px] text-zinc-400">→ {r.details[1]}</div>}
                             </div>
                           ))}
                         </div>
-                        <button onClick={() => downloadAuditPdf(msg.audit, msg.cadFileName)} disabled={auditPdfBusy} className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs cursor-pointer disabled:opacity-50">
+                        <button onClick={() => downloadAuditPdf(msg.audit, msg.cadFileName)} disabled={auditPdfBusy} className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-zinc-950 font-bold text-xs cursor-pointer disabled:opacity-50">
                           <Download className="w-3.5 h-3.5" /> {auditPdfBusy ? 'Building PDF…' : 'Download Audit PDF'}
                         </button>
-                        <div className="text-[10px] text-slate-500">Preliminary design screening from the vortex-lattice + empirical model, not a certification. Verify failed or marginal items in Fluent (Run CFD tab).</div>
+                        <div className="text-[10px] text-zinc-500">Preliminary design screening from the vortex-lattice + empirical model, not a certification. Verify failed or marginal items in Fluent (Run CFD tab).</div>
                       </div>
                     ) : (
                       <div>{msg.text}</div>
@@ -5025,19 +5025,19 @@ export default function App() {
                 <div ref={chatEndRef} />
               </div>
               <form onSubmit={(e) => { e.preventDefault(); handleSendPrompt(); }} className="flex gap-2">
-                <input type="text" value={chatInput} onChange={(e) => setChatInput(e.target.value)} placeholder="e.g. 'Mach 0.85 at 11 km, AoA 4'" className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-cyan-400 outline-none" />
-                <button type="submit" className="px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer"><Send className="w-3.5 h-3.5" /> Send</button>
+                <input type="text" value={chatInput} onChange={(e) => setChatInput(e.target.value)} placeholder="e.g. 'Mach 0.85 at 11 km, AoA 4'" className="flex-1 bg-[#16191d] border border-[#2c323a] rounded-lg px-3 py-2 text-xs text-white placeholder-zinc-500 focus:border-sky-400 outline-none" />
+                <button type="submit" className="px-3.5 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-zinc-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer"><Send className="w-3.5 h-3.5" /> Send</button>
               </form>
-              <div className="h-40 bg-[#070a12] border border-slate-800 rounded-lg p-2.5 flex flex-col overflow-hidden">
-                <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 pb-1.5 border-b border-slate-800/80">
-                  <span className="flex items-center gap-1.5 text-cyan-400"><Terminal className="w-3 h-3" /> MCP JSON-RPC 2.0 TOOL CALLS</span>
-                  <span className="text-emerald-400">ansys-fluent-mcp</span>
+              <div className="h-40 bg-[#141619] border border-[#2c323a] rounded-lg p-2.5 flex flex-col overflow-hidden">
+                <div className="flex items-center justify-between text-[10px] font-mono text-zinc-400 pb-1.5 border-b border-[#2c323a]">
+                  <span className="flex items-center gap-1.5 text-sky-400"><Terminal className="w-3 h-3" /> MCP JSON-RPC 2.0 TOOL CALLS</span>
+                  <span className="text-sky-400">ansys-fluent-mcp</span>
                 </div>
-                <div className="flex-1 overflow-y-auto font-mono text-[11px] text-slate-300 pt-1.5 space-y-2">
+                <div className="flex-1 overflow-y-auto font-mono text-[11px] text-zinc-300 pt-1.5 space-y-2">
                   {rpcHistory.map((item, i) => (
-                    <div key={i} className="border-l-2 border-cyan-500/60 pl-2">
-                      <div className="text-[10px] text-cyan-400">[{item.timestamp}] → {item.method}</div>
-                      <pre className="text-[10px] text-slate-400 overflow-x-auto">{JSON.stringify(item.params, null, 2)}</pre>
+                    <div key={i} className="border-l-2 border-sky-500/60 pl-2">
+                      <div className="text-[10px] text-sky-400">[{item.timestamp}] → {item.method}</div>
+                      <pre className="text-[10px] text-zinc-400 overflow-x-auto">{JSON.stringify(item.params, null, 2)}</pre>
                     </div>
                   ))}
                 </div>
@@ -5048,34 +5048,34 @@ export default function App() {
           {rightTab === 'code' && (
             <div className="flex-1 flex flex-col overflow-hidden p-3 gap-2.5">
               {/* RUN IT: step-by-step terminal instructions */}
-              <div className="bg-emerald-500/5 border border-emerald-500/30 rounded-xl p-3 space-y-2">
+              <div className="bg-sky-500/5 border border-sky-500/30 rounded-xl p-3 space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-emerald-300 flex items-center gap-1.5"><Terminal className="w-3.5 h-3.5" /> Run it on your machine</span>
-                  <span className="text-[10px] font-mono text-slate-400">needs Ansys Fluent installed</span>
+                  <span className="text-xs font-bold text-sky-300 flex items-center gap-1.5"><Terminal className="w-3.5 h-3.5" /> Run it on your machine</span>
+                  <span className="text-[10px] font-mono text-zinc-400">needs Ansys Fluent installed</span>
                 </div>
-                <ol className="text-[11px] text-slate-300 space-y-1.5 list-decimal list-inside">
-                  <li>Save the script below as <span className="font-mono text-cyan-300">aero_mcp_server.py</span> in the same folder as <span className="font-mono text-cyan-300">{cadFileName}</span>.</li>
+                <ol className="text-[11px] text-zinc-300 space-y-1.5 list-decimal list-inside">
+                  <li>Save the script below as <span className="font-mono text-sky-300">aero_mcp_server.py</span> in the same folder as <span className="font-mono text-sky-300">{cadFileName}</span>.</li>
                   <li>Install the Python packages once:</li>
                 </ol>
-                <div className="flex items-center gap-2 bg-[#05070d] border border-slate-800 rounded-lg px-2.5 py-1.5">
-                  <code className="flex-1 text-[11px] font-mono text-slate-200 overflow-x-auto whitespace-nowrap">{PIP_COMMAND}</code>
-                  <button onClick={() => copyText(PIP_COMMAND, 'pip')} className="shrink-0 text-[10px] font-mono text-cyan-300 hover:text-cyan-200 cursor-pointer flex items-center gap-1">
+                <div className="flex items-center gap-2 bg-[#141619] border border-[#2c323a] rounded-lg px-2.5 py-1.5">
+                  <code className="flex-1 text-[11px] font-mono text-zinc-200 overflow-x-auto whitespace-nowrap">{PIP_COMMAND}</code>
+                  <button onClick={() => copyText(PIP_COMMAND, 'pip')} className="shrink-0 text-[10px] font-mono text-sky-300 hover:text-sky-200 cursor-pointer flex items-center gap-1">
                     {copiedKey === 'pip' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
                   </button>
                 </div>
-                <ol start={3} className="text-[11px] text-slate-300 list-decimal list-inside">
+                <ol start={3} className="text-[11px] text-zinc-300 list-decimal list-inside">
                   <li>Open a terminal in that folder and run:</li>
                 </ol>
-                <div className="flex items-center gap-2 bg-[#05070d] border border-emerald-500/40 rounded-lg px-2.5 py-2">
-                  <code className="flex-1 text-[11px] font-mono text-emerald-200 overflow-x-auto whitespace-nowrap">{runCommand}</code>
-                  <button onClick={() => copyText(runCommand, 'cmd')} className="shrink-0 px-2 py-1 rounded bg-emerald-500/15 border border-emerald-500/40 text-[10px] font-mono text-emerald-300 hover:bg-emerald-500/25 cursor-pointer flex items-center gap-1">
+                <div className="flex items-center gap-2 bg-[#141619] border border-sky-500/40 rounded-lg px-2.5 py-2">
+                  <code className="flex-1 text-[11px] font-mono text-sky-200 overflow-x-auto whitespace-nowrap">{runCommand}</code>
+                  <button onClick={() => copyText(runCommand, 'cmd')} className="shrink-0 px-2 py-1 rounded bg-sky-500/15 border border-sky-500/40 text-[10px] font-mono text-sky-300 hover:bg-sky-500/25 cursor-pointer flex items-center gap-1">
                     {copiedKey === 'cmd' ? (<><Check className="w-3 h-3" /> Copied</>) : (<><Copy className="w-3 h-3" /> Copy</>)}
                   </button>
                 </div>
-                <div className="text-[10px] text-slate-400 leading-relaxed">
-                  It wraps your mesh in a wind tunnel, meshes and solves in Fluent, iterates until CL and CD stop changing (up to 400 iterations), prints a result dictionary (CL, CD, L/D, lift and drag in N), and writes a full PDF report next to your STL: <span className="font-mono text-emerald-300">{cadFileName.replace(/\.[^.]+$/, '')}_AeroFlow_Report.pdf</span> (setup, results vs. this app's estimate, geometry views, convergence, surface Cp/Cf). To use it as an MCP server instead, run <span className="font-mono text-slate-300">python aero_mcp_server.py</span>.
+                <div className="text-[10px] text-zinc-400 leading-relaxed">
+                  It wraps your mesh in a wind tunnel, meshes and solves in Fluent, iterates until CL and CD stop changing (up to 400 iterations), prints a result dictionary (CL, CD, L/D, lift and drag in N), and writes a full PDF report next to your STL: <span className="font-mono text-sky-300">{cadFileName.replace(/\.[^.]+$/, '')}_AeroFlow_Report.pdf</span> (setup, results vs. this app's estimate, geometry views, convergence, surface Cp/Cf). To use it as an MCP server instead, run <span className="font-mono text-zinc-300">python aero_mcp_server.py</span>.
                 </div>
-                <div className="text-[10px] text-slate-300 bg-slate-900/70 border border-slate-700 rounded p-1.5 leading-relaxed">
+                <div className="text-[10px] text-zinc-300 bg-[#23282f]/70 border border-[#3a414a] rounded p-1.5 leading-relaxed">
                   {model
                     ? <>The script rotates your model into the tunnel using the orientation shown in the viewer (nose → −X, up → +Z), then pitches it to α = {aoa}° and yaws it to β = {sideslip}°. If the viewer shows the nose the wrong way, fix it with the Align buttons before copying the script.</>
                     : <>No model loaded: the script assumes the STL nose already points to −X with +Z up. Upload the model here so the orientation is detected for you.</>}
@@ -5090,19 +5090,19 @@ export default function App() {
 
               <div className="flex items-center justify-between">
                 <div>
-                  <div className="text-xs font-bold text-slate-200">aero_mcp_server.py</div>
-                  <div className="text-[11px] text-slate-400">Defaults follow the current Mach, α, β, altitude, y⁺, mesh level, orientation and reference values</div>
+                  <div className="text-xs font-bold text-zinc-200">aero_mcp_server.py</div>
+                  <div className="text-[11px] text-zinc-400">Defaults follow the current Mach, α, β, altitude, y⁺, mesh level, orientation and reference values</div>
                 </div>
                 <div className="flex gap-1.5">
-                  <button onClick={downloadPythonFile} className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-mono cursor-pointer">
+                  <button onClick={downloadPythonFile} className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#2b3139] hover:bg-[#353c45] text-zinc-200 border border-[#3a414a] text-xs font-mono cursor-pointer">
                     <Download className="w-3.5 h-3.5" /> .py
                   </button>
-                  <button onClick={() => copyText(pyFluentScript, 'py')} className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 text-xs font-mono cursor-pointer">
+                  <button onClick={() => copyText(pyFluentScript, 'py')} className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/30 text-xs font-mono cursor-pointer">
                     {copiedKey === 'py' ? (<><Check className="w-3.5 h-3.5 text-emerald-400" /> Copied</>) : (<><Copy className="w-3.5 h-3.5" /> Copy</>)}
                   </button>
                 </div>
               </div>
-              <pre className="flex-1 min-h-[200px] overflow-auto bg-[#060810] border border-slate-800 rounded-xl p-3 text-[11px] font-mono text-cyan-100/90 leading-relaxed">{pyFluentScript}</pre>
+              <pre className="flex-1 min-h-[200px] overflow-auto bg-[#141619] border border-[#2c323a] rounded-xl p-3 text-[11px] font-mono text-sky-100/90 leading-relaxed">{pyFluentScript}</pre>
             </div>
           )}
         </section>
@@ -5110,18 +5110,18 @@ export default function App() {
 
       {/* REPORT MODAL */}
       {reportModalOpen && reportSnapshots && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-[#0b101e] border border-slate-700 rounded-2xl max-w-5xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between bg-slate-950/80">
+        <div className="fixed inset-0 z-50 bg-[#16191d]/80 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-[#1c2026] border border-[#3a414a] rounded-2xl max-w-5xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#2c323a] flex items-center justify-between bg-[#16191d]/80">
               <div>
-                <h2 className="text-sm font-bold text-white flex items-center gap-2"><FileText className="w-4 h-4 text-cyan-400" /> Report Preview (2-page PDF)</h2>
-                <p className="text-xs text-slate-400 font-mono">{cadFileName} · Mach {mach.toFixed(2)} · α {aoa.toFixed(1)}° · L/D {dash(aero.LD, 2)}</p>
+                <h2 className="text-sm font-bold text-white flex items-center gap-2"><FileText className="w-4 h-4 text-sky-400" /> Report Preview (2-page PDF)</h2>
+                <p className="text-xs text-zinc-400 font-mono">{cadFileName} · Mach {mach.toFixed(2)} · α {aoa.toFixed(1)}° · L/D {dash(aero.LD, 2)}</p>
               </div>
               <div className="flex items-center gap-2">
-                <button onClick={downloadFullPDFReport} disabled={isGeneratingPdf} className="flex items-center gap-2 px-4 py-2 rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 font-bold text-xs cursor-pointer">
+                <button onClick={downloadFullPDFReport} disabled={isGeneratingPdf} className="flex items-center gap-2 px-4 py-2 rounded-lg bg-sky-400 text-zinc-950 hover:bg-sky-300 font-bold text-xs cursor-pointer">
                   <Download className="w-4 h-4" /> {isGeneratingPdf ? 'Compiling…' : 'Download PDF'}
                 </button>
-                <button onClick={() => setReportModalOpen(false)} className="p-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-white border border-slate-800 cursor-pointer"><X className="w-4 h-4" /></button>
+                <button onClick={() => setReportModalOpen(false)} className="p-2 rounded-lg bg-[#23282f] hover:bg-[#2b3139] text-zinc-400 hover:text-white border border-[#2c323a] cursor-pointer"><X className="w-4 h-4" /></button>
               </div>
             </div>
             <div className="p-5 overflow-y-auto space-y-5 text-xs">
@@ -5132,15 +5132,15 @@ export default function App() {
                   { src: reportSnapshots.topSnap, label: 'Top planform' },
                   { src: reportSnapshots.meshSnap, label: 'Front' }
                 ].map((s) => (
-                  <div key={s.label} className="bg-slate-950 border border-slate-800 rounded-xl overflow-hidden">
-                    <img src={s.src} alt={s.label} className="w-full h-48 object-contain bg-[#1d2433]" />
-                    <div className="px-3 py-2 text-[11px] font-mono text-slate-300 border-t border-slate-800">{s.label}</div>
+                  <div key={s.label} className="bg-[#16191d] border border-[#2c323a] rounded-xl overflow-hidden">
+                    <img src={s.src} alt={s.label} className="w-full h-48 object-contain bg-[#1b1e23]" />
+                    <div className="px-3 py-2 text-[11px] font-mono text-zinc-300 border-t border-[#2c323a]">{s.label}</div>
                   </div>
                 ))}
               </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <img src={reportSnapshots.polarChartUrl} alt="Polar" className="w-full rounded border border-slate-800" />
-                <img src={reportSnapshots.resChartUrl} alt="Residuals" className="w-full rounded border border-slate-800" />
+                <img src={reportSnapshots.polarChartUrl} alt="Polar" className="w-full rounded border border-[#2c323a]" />
+                <img src={reportSnapshots.resChartUrl} alt="Residuals" className="w-full rounded border border-[#2c323a]" />
               </div>
             </div>
           </div>
