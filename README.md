@@ -28,7 +28,7 @@ Drop any raw `.stl`, `.obj`, or `.ply` aircraft or UAV mesh (tested up to $1.4\t
 ### 3. Automated Headless ANSYS Fluent Pipeline (`aero_mcp_server.py`)
 * **Manifold Surface Wrapping for Dirty CAD:** Uses vectorized Marching Tetrahedra + 12-pass Taubin $\lambda/\mu$ smoothing to convert non-manifold, self-intersecting `.stl` files into watertight 2-manifold meshes under the ANSYS Student $1\text{M}$-face limit.
 * **Automatic 3-Zone Wind Tunnel Generation:** Generates a multi-solid domain (`wall_aircraft`, `velocity_inlet`, `pressure_outlet`, `symmetry_tunnel`) and computes first-layer prism height $\Delta y_1$ from target wall $y^+$.
-* **95% Setup Time Reduction:** Launches `ansys.fluent.core` (`PyFluent`) headlessly, executes the Watertight Geometry Poly-Hexcore workflow, converges a $k$-$\omega$ SST RANS solution in **$<2\text{ minutes}$**, and exports `.cas.h5`, `.dat.h5`, and force reports.
+* **95% Setup Time Reduction:** Launches `ansys.fluent.core` (`PyFluent`) headlessly, executes the Watertight Geometry Poly-Hexcore workflow, converges a SST RANS solution in **$<2\text{ minutes}$**, and exports `.cas.h5`, `.dat.h5`, and force reports.
 
 ### 4. Deterministic 2-Page Engineering PDF Reports
 * Built-in pure-JavaScript PDF 1.4 compiler that captures 4 orthographic/isometric WebGL views, polar curves, ISA atmospheric parameters, and AoA sweep tables into a standalone `.pdf` report with one click.
