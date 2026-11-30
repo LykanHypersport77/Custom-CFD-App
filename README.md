@@ -41,4 +41,4 @@ Drop any raw `.stl`, `.obj`, or `.ply` aircraft or UAV mesh (tested up to $1.4\t
 | :--- | :--- | :--- |
 | **Frontend UI & 3D Viewport** | React, Three.js, Custom GLSL Shaders, Tailwind CSS, Recharts | Full-screen Tactical HUD, interactive 3D wind tunnel, polar plots, and PDF report compiler |
 | **In-Browser Physics Kernel** | Pure JavaScript (`Float32Array` / `Float64Array` LU Solver + 3D EDT) | Voxel SDF generation, planform extraction, 3D VLM solver, and RK2 Biot–Savart streamline tracer |
-| **Agentic CFD Backend** | Python, `ansys-fluent-core` (`PyFluent`), `mcp` (`MCPServer`), FastAPI, NumPy | Marching-Tetrahedra manifold wrapper, headless Poly-Hexcore meshing, and $k$-$\omega$ SST RANS solver |
+| **Agentic CFD Backend** | Python, `ansys-fluent-core` (`PyFluent`), `mcp` (`MCPServer`), FastAPI, NumPy | Marching-Tetrahedra manifold wrapper, headless Poly-Hexcore meshing, and SST RANS solver |
