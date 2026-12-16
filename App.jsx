@@ -2,10 +2,12 @@ import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import * as THREE from 'three';
 import {
   Wind, Play, Cpu, Layers, Terminal, FileCode, Sparkles, Activity, Gauge, Compass, Upload,
-  Check, Copy, RefreshCw, Send, Sliders, Box, FileText, Download, X, AlertCircle, Loader
+  Check, Copy, RefreshCw, Send, Sliders, Box, FileText, Download, X, AlertCircle, Loader,
+  Scale, ClipboardCheck, Crosshair, Plus, Trash2, Plane, Mail
 } from 'lucide-react';
 import {
-  LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine, Legend
+  LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine, Legend,
+  ComposedChart, Scatter
 } from 'recharts';
 
 // AeroFlow MCP Studio — upload-driven external aerodynamics viewer.
@@ -901,6 +903,19 @@ function compressibilityFactor(an, mach) {
   return sub * (1 - t) + supAt(1.15) * t;
 }
 
+// How far to trust the fast estimate at a given Mach (shown next to the Mach slider,
+// on the presets, in the viewport and in the reports)
+function methodFidelity(mach) {
+  if (mach < 0.3) return { rough: false, tag: 'VLM · incompressible', short: 'Subsonic',
+    text: 'Vortex-lattice lift and induced drag with empirical profile drag. This is the method\'s design range.' };
+  if (mach < 0.7) return { rough: false, tag: 'VLM + compressibility', short: 'Subsonic',
+    text: 'Vortex-lattice with the DATCOM (Prandtl–Glauert-type) lift-slope correction. Reliable while the flow stays fully subsonic.' };
+  if (mach < 1.2) return { rough: true, tag: 'Transonic · rough estimate', short: 'Transonic',
+    text: 'Linear vortex-lattice with DATCOM compressibility and Korn-equation wave drag. Shocks, shock-induced separation and buffet are not modelled, so treat CL, CD and Cp as rough estimates; use the Fluent setup (density-based) for numbers.' };
+  return { rough: true, tag: 'Supersonic · rough estimate', short: 'Supersonic',
+    text: 'Linearised supersonic lift slope (4/β with a tip correction) and Sears–Haack/Korn wave drag; the subsonic vortex lattice is only blended in. Not a supersonic panel or shock method, so treat the results as rough estimates; use the Fluent setup for numbers.' };
+}
+
 function computeFlightAero(p) {
   const { an, mach, aoa, sideslip, altitude, metersPerUnit, sRefOverride, cRefOverride, targetYPlus, prismLayers, meshDensity } = p;
   const atm = isaAtmosphere(altitude);
@@ -944,7 +959,7 @@ function computeFlightAero(p) {
   const base = {
     temperature: atm.T, pressure: atm.p, density: atm.rho, speedOfSound: atm.a, velocity: V, dynamicPressure: q, mu: atm.mu,
     reynolds, firstLayerHeightM, firstLayerHeightUm: firstLayerHeightM * 1e6, totalBLThicknessMm,
-    totalCells, meshSpec, solverType, regimeLabel, flowVector, Sref, cRef, Sauto, cAuto
+    totalCells, meshSpec, solverType, regimeLabel, flowVector, Sref, cRef, Sauto, cAuto, fidelity: methodFidelity(mach)
   };
   if (!an) return { ...base, hasModel: false };
 
@@ -1464,6 +1479,609 @@ function turboColor(x) {
     Math.max(0, Math.min(1, 0.09140261 + 2.19418839 * t + 4.84296658 * t2 - 14.18503333 * t3 + 4.27729857 * t4 + 2.82956604 * t5)),
     Math.max(0, Math.min(1, 0.1066733 + 12.64194608 * t - 60.58204836 * t2 + 110.36276771 * t3 - 89.90310912 * t4 + 27.34824973 * t5))
   ];
+}
+
+// ---------------------------------------------------------------------------
+// 1K. VALIDATION BENCHMARK — fast estimate vs reference RANS / wind tunnel / flight test
+// ---------------------------------------------------------------------------
+const RESULT_SCHEMA = 'aeroflow-cfd-result/1';
+const REF_SOURCES = ['Fluent RANS', 'Other CFD', 'Wind tunnel', 'Flight test'];
+// Agreement bands used in the report (typical conceptual-design accuracy for a
+// vortex-lattice + empirical-drag method versus RANS)
+const AGREEMENT_BANDS = { CL: { good: 10, fair: 20 }, CD: { good: 15, fair: 30 }, LD: { good: 15, fair: 30 } };
+
+const numOrNull = (v) => {
+  const x = typeof v === 'string' ? parseFloat(v) : v;
+  return typeof x === 'number' && Number.isFinite(x) ? x : null;
+};
+
+// Printed Python dict → JSON text (single quotes, True/False/None, nan/inf, np.float64(...), tuples)
+function pythonReprToJSON(text) {
+  const s = String(text).trim().replace(/np\.(?:float|int|uint)\d*\(([^()]*)\)/g, '$1');
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === "'" || ch === '"') {
+      const q = ch;
+      let j = i + 1;
+      out += '"';
+      while (j < s.length && s[j] !== q) {
+        const c = s[j];
+        if (c === '\\' && j + 1 < s.length) {
+          const n = s[j + 1];
+          if (n === "'") out += "'";
+          else if (n === 'x' && /^[0-9a-fA-F]{2}$/.test(s.slice(j + 2, j + 4))) { out += '\\u00' + s.slice(j + 2, j + 4); j += 2; }
+          else if ('\\"/bfnrtu'.includes(n)) out += '\\' + n;
+          else out += '\\\\' + n;
+          j += 2;
+          continue;
+        }
+        out += c === '"' ? '\\"' : c === '\n' ? '\\n' : c;
+        j++;
+      }
+      out += '"';
+      i = j + 1;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i;
+      while (j < s.length && /[A-Za-z0-9_]/.test(s[j])) j++;
+      const w = s.slice(i, j);
+      out += { True: 'true', False: 'false', None: 'null', nan: 'null', NaN: 'null', inf: 'null', Infinity: 'null' }[w] ?? w;
+      i = j;
+      continue;
+    }
+    out += ch === '(' ? '[' : ch === ')' ? ']' : ch;
+    i++;
+  }
+  return out.replace(/-null/g, 'null').replace(/,\s*([}\]])/g, '$1');
+}
+
+function makeRefCase(o, defaults = {}) {
+  const pick = (...keys) => { for (const k of keys) { const v = numOrNull(o[k]); if (v !== null) return v; } return null; };
+  const CL = pick('CL', 'cl', 'C_L');
+  const CD = pick('CD', 'cd', 'C_D');
+  const c = {
+    id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`,
+    source: o.source || defaults.source || 'Other CFD',
+    label: o.label || o.name || o.case || defaults.label || '',
+    mach: pick('mach', 'Mach', 'M') ?? defaults.mach ?? null,
+    aoa: pick('aoa', 'aoa_deg', 'alpha', 'alpha_deg', 'AoA') ?? defaults.aoa ?? null,
+    beta: pick('beta', 'sideslip', 'sideslip_deg', 'beta_deg') ?? defaults.beta ?? 0,
+    alt: pick('alt', 'altitude', 'altitude_m') ?? defaults.alt ?? 0,
+    velocity: pick('velocity', 'velocity_ms', 'airspeed', 'airspeed_ms', 'V', 'tas_ms'),
+    Sref: pick('Sref', 'ref_area_m2', 's_ref') ?? defaults.Sref ?? null,
+    cRef: pick('cRef', 'ref_chord_m', 'c_ref') ?? defaults.cRef ?? null,
+    CL, CD,
+    CM: pick('CM', 'cm', 'C_M', 'Cm'),
+    LD: pick('LD', 'L_over_D', 'l_over_d') ?? (CL !== null && CD ? CL / CD : null),
+    wallTimeS: pick('wallTimeS', 'wall_time_s'),
+    cells: pick('cells', 'estimated_cells'),
+    status: o.status || defaults.status || '',
+    converged: typeof o.converged === 'boolean' ? o.converged : null,
+    geometryMode: o.geometry_mode_used || o.geometryMode || '',
+    meshLevel: o.mesh_level || o.meshLevel || '',
+    momentRef: o.momentRef || defaults.momentRef || 'quarter_mac',
+    assumed: [...(defaults.assumed || [])],
+    file: defaults.file || ''
+  };
+  if (c.mach === null && c.velocity !== null) {
+    c.mach = c.velocity / isaAtmosphere(c.alt || 0).a;
+  }
+  return c;
+}
+
+function caseFromResultDict(r, file, fallback) {
+  const cond = r.conditions || r.inputs || {};
+  const res = r.result || r;
+  const assumed = [];
+  const get = (k, fk, label) => {
+    const v = numOrNull(cond[k]);
+    if (v !== null) return v;
+    assumed.push(label);
+    return fallback[fk];
+  };
+  const defaults = {
+    source: 'Fluent RANS',
+    file,
+    label: (r.cad_file || res.prepared_stl || file || '').toString().split(/[\\/]/).pop(),
+    mach: get('mach', 'mach', 'Mach'),
+    aoa: get('aoa_deg', 'aoa', 'α'),
+    beta: get('sideslip_deg', 'beta', 'β'),
+    alt: get('altitude_m', 'alt', 'altitude'),
+    Sref: numOrNull(cond.ref_area_m2) ?? fallback.Sref,
+    cRef: numOrNull(cond.ref_chord_m) ?? fallback.cRef,
+    status: res.status,
+    momentRef: 'bbox_center',
+    assumed
+  };
+  if (numOrNull(cond.ref_area_m2) === null) assumed.push('S_ref');
+  const c = makeRefCase({ ...res, wall_time_s: r.wall_time_s ?? res.wall_time_s }, defaults);
+  return c;
+}
+
+// Reads an AeroFlow results JSON, a pasted Python result dict, a JSON array or a CSV table.
+// `fallback` = current app conditions, used (and flagged) when a pasted dict has no conditions.
+function parseReferenceText(text, file, fallback) {
+  const t = String(text || '').trim();
+  const warnings = [];
+  if (!t) return { cases: [], warnings: ['Nothing to import.'] };
+  let obj = null;
+  if (t[0] === '{' || t[0] === '[') {
+    try { obj = JSON.parse(t); } catch (e) {
+      try { obj = JSON.parse(pythonReprToJSON(t)); } catch (e2) { warnings.push(`Could not read ${file || 'the pasted text'} as JSON or a Python dict (${e2.message}).`); return { cases: [], warnings }; }
+    }
+  }
+  const cases = [];
+  const fromObj = (o) => {
+    if (!o || typeof o !== 'object') return;
+    if (o.schema === RESULT_SCHEMA || o.result || o.conditions || ('status' in o && ('CL' in o || 'detail' in o))) {
+      const res = o.result || o;
+      if (numOrNull(res.CL) === null || numOrNull(res.CD) === null) {
+        warnings.push(`${file || 'Pasted result'}: no CL/CD in the result (status ${res.status || 'unknown'}${res.detail ? ': ' + String(res.detail).slice(0, 120) : ''}). Skipped.`);
+        return;
+      }
+      cases.push(caseFromResultDict(o, file, fallback));
+    } else {
+      const c = makeRefCase(o, { file, source: o.source || 'Other CFD', alt: fallback.alt, beta: 0 });
+      if (c.CL === null && c.CD === null) { warnings.push('A row without CL or CD was skipped.'); return; }
+      if (c.mach === null || c.aoa === null) { warnings.push(`Row "${c.label || '?'}" needs Mach (or airspeed) and α. Skipped.`); return; }
+      cases.push(c);
+    }
+  };
+  if (obj !== null) {
+    (Array.isArray(obj) ? obj : [obj]).forEach(fromObj);
+    return { cases, warnings };
+  }
+  // CSV / TSV with a header row
+  const lines = t.split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith('#'));
+  if (lines.length < 2) return { cases, warnings: ['Expected a header row plus data rows (CSV), an AeroFlow results JSON, or the printed result dictionary.'] };
+  const sep = lines[0].includes('\t') ? '\t' : lines[0].includes(';') && !lines[0].includes(',') ? ';' : ',';
+  const head = lines[0].split(sep).map((h) => h.trim().replace(/^"|"$/g, ''));
+  const norm = (h) => h.toLowerCase().replace(/[\s()[\]°/]+/g, '_').replace(/_+$/, '');
+  const alias = (h) => {
+    const n = norm(h);
+    if (/^(mach|m|mach_number)$/.test(n)) return 'mach';
+    if (/^(aoa|alpha|α|aoa_deg|alpha_deg|angle_of_attack.*)$/.test(n)) return 'aoa';
+    if (/^(beta|sideslip.*|β|beta_deg)$/.test(n)) return 'beta';
+    if (/^(alt|altitude.*|alt_m|h_m)$/.test(n)) return 'alt';
+    if (/^(v|tas|airspeed.*|velocity.*|v_ms|tas_ms|speed.*)$/.test(n)) return 'velocity';
+    if (/^(cl|c_l)$/.test(n)) return 'CL';
+    if (/^(cd|c_d)$/.test(n)) return 'CD';
+    if (/^(cm|c_m|cmy)$/.test(n)) return 'CM';
+    if (/^(l_d|ld|l_over_d)$/.test(n)) return 'LD';
+    if (/^(source|method|type)$/.test(n)) return 'source';
+    if (/^(label|name|case|run|id)$/.test(n)) return 'label';
+    if (/^(sref|s_ref|ref_area.*|area_m2)$/.test(n)) return 'Sref';
+    if (/^(cref|c_ref|mac|ref_chord.*)$/.test(n)) return 'cRef';
+    if (/^(wall_time.*|runtime.*|time_s)$/.test(n)) return 'wall_time_s';
+    return n;
+  };
+  const keys = head.map(alias);
+  if (!keys.includes('CL') && !keys.includes('CD')) return { cases, warnings: [`No CL or CD column found in ${file || 'the table'} (header: ${head.join(', ')}).`] };
+  for (let r = 1; r < lines.length; r++) {
+    const cells = lines[r].split(sep).map((x) => x.trim().replace(/^"|"$/g, ''));
+    const o = {};
+    keys.forEach((k, j) => { o[k] = cells[j]; });
+    fromObj(o);
+  }
+  return { cases, warnings };
+}
+
+const linFit = (xs, ys) => {
+  const n = xs.length;
+  const mx = xs.reduce((a, b) => a + b, 0) / n, my = ys.reduce((a, b) => a + b, 0) / n;
+  let sxy = 0, sxx = 0;
+  for (let i = 0; i < n; i++) { sxy += (xs[i] - mx) * (ys[i] - my); sxx += (xs[i] - mx) ** 2; }
+  const slope = sxx > 1e-12 ? sxy / sxx : NaN;
+  return { slope, intercept: my - slope * mx };
+};
+const gradeOf = (pct, band) => (pct === null ? null : Math.abs(pct) <= band.good ? 'good' : Math.abs(pct) <= band.fair ? 'fair' : 'poor');
+const median = (a) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); const m = s.length >> 1; return s.length % 2 ? s[m] : 0.5 * (s[m - 1] + s[m]); };
+
+// base = the computeFlightAero parameter set of the current session (an, metersPerUnit, overrides…)
+function runValidation(an, base, cases, meta = {}) {
+  const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  const xMid = 0.5 * (an.bbox.min[0] + an.bbox.max[0]);
+  const rows = cases.map((c) => {
+    const p = {
+      ...base, mach: c.mach, aoa: c.aoa, sideslip: c.beta || 0, altitude: c.alt || 0,
+      sRefOverride: c.Sref > 0 ? c.Sref : base.sRefOverride, cRefOverride: c.cRef > 0 ? c.cRef : base.cRefOverride
+    };
+    const t0 = now();
+    const r = computeFlightAero(p);
+    const ms = now() - t0;
+    const h = 0.5;
+    const rp = computeFlightAero({ ...p, aoa: c.aoa + h }), rm = computeFlightAero({ ...p, aoa: c.aoa - h });
+    // Fluent reports the pitching moment about the geometry bounding-box centre; move the
+    // estimate there (lift acting through the 25 % MAC reference, wind-axis lift ⟂ freestream)
+    const toRef = (res) => (c.momentRef === 'bbox_center'
+      ? res.CM + res.CL * Math.cos((c.aoa * Math.PI) / 180) * ((xMid - an.ref.xRef) * base.metersPerUnit) / res.cRef
+      : res.CM);
+    const vlm = {
+      CL: r.CL, CD: r.CD, CM: toRef(r), LD: r.LD,
+      CLa: (rp.CL - rm.CL) / (2 * h), CMa: (toRef(rp) - toRef(rm)) / (2 * h),
+      xNpPct: r.xNpFraction * 100, Sref: r.Sref, cRef: r.cRef, V: r.velocity, Re: r.reynolds, q: r.dynamicPressure,
+      liftN: r.liftN, dragN: r.dragN, stalled: r.stallSigma > 0.5, cd0: r.cdParasitic, cdi: r.cdInduced, cdw: r.cdWave
+    };
+    const refLD = c.LD ?? (c.CL !== null && c.CD ? c.CL / c.CD : null);
+    const d = (a, b) => (a === null || b === null || a === undefined || b === undefined ? null : a - b);
+    const pct = (a, b) => (a === null || b === null || b === undefined || Math.abs(b) < 1e-9 ? null : (100 * (a - b)) / Math.abs(b));
+    const row = {
+      c, vlm, ms, refLD,
+      dCL: d(vlm.CL, c.CL), pCL: pct(vlm.CL, c.CL),
+      dCD: d(vlm.CD, c.CD), pCD: pct(vlm.CD, c.CD),
+      dCM: d(vlm.CM, c.CM), pLD: pct(vlm.LD, refLD)
+    };
+    row.grade = { CL: gradeOf(row.pCL, AGREEMENT_BANDS.CL), CD: gradeOf(row.pCD, AGREEMENT_BANDS.CD), LD: gradeOf(row.pLD, AGREEMENT_BANDS.LD) };
+    row.flags = [];
+    if (c.assumed.length) row.flags.push(`${c.assumed.join(', ')} not in the file: assumed from the app's current settings`);
+    if (c.status && !/CONVERGED/i.test(c.status)) row.flags.push(`reference status ${c.status}`);
+    if (/legacy/i.test(c.geometryMode)) row.flags.push('reference used the inflated legacy geometry (CD biased high)');
+    if (vlm.stalled) row.flags.push('beyond the estimate\'s stall point (empirical separation model)');
+    if (c.mach > 0.3 && /fluent/i.test(c.source)) row.flags.push('M > 0.3 with constant-density Fluent setup');
+    return row;
+  });
+
+  const stat = (key) => {
+    const v = rows.map((r) => r[key]).filter((x) => x !== null && Number.isFinite(x));
+    if (!v.length) return null;
+    const n = v.length;
+    return {
+      n, bias: v.reduce((a, b) => a + b, 0) / n,
+      mae: v.reduce((a, b) => a + Math.abs(b), 0) / n,
+      rms: Math.sqrt(v.reduce((a, b) => a + b * b, 0) / n),
+      max: Math.max(...v.map(Math.abs))
+    };
+  };
+  const summary = { pCL: stat('pCL'), pCD: stat('pCD'), pLD: stat('pLD'), dCL: stat('dCL'), dCD: stat('dCD'), dCM: stat('dCM') };
+
+  // Lift-curve / pitch-moment slopes per sweep (same source, Mach, altitude, β; ≥ 2 distinct α)
+  const groups = new Map();
+  rows.forEach((r) => {
+    const k = `${r.c.source}|${(r.c.mach ?? 0).toFixed(2)}|${Math.round((r.c.alt ?? 0) / 50)}|${(r.c.beta || 0).toFixed(1)}`;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(r);
+  });
+  const slopes = [];
+  groups.forEach((g) => {
+    const pts = g.filter((r) => r.c.CL !== null && !r.vlm.stalled && !r.c.assumed.length);
+    const as = pts.map((r) => r.c.aoa);
+    if (pts.length < 2 || Math.max(...as) - Math.min(...as) < 0.9) return;
+    const ref = linFit(as, pts.map((r) => r.c.CL));
+    const est = linFit(as, pts.map((r) => r.vlm.CL));
+    const cmPts = pts.filter((r) => r.c.CM !== null);
+    let cm = null;
+    if (cmPts.length >= 2) {
+      const ca = cmPts.map((r) => r.c.aoa);
+      const rr = linFit(ca, cmPts.map((r) => r.c.CM)), ee = linFit(ca, cmPts.map((r) => r.vlm.CM));
+      cm = { ref: rr.slope, est: ee.slope };
+    }
+    slopes.push({
+      source: g[0].c.source, mach: g[0].c.mach, alt: g[0].c.alt, n: pts.length, aRange: [Math.min(...as), Math.max(...as)],
+      CLa: { ref: ref.slope, est: est.slope, pct: (100 * (est.slope - ref.slope)) / Math.abs(ref.slope || 1e-9) },
+      alpha0: { ref: -ref.intercept / ref.slope, est: -est.intercept / est.slope },
+      CMa: cm,
+      // neutral point shift relative to the moment reference: Δx/c = −CMα/CLα
+      npShift: cm ? { ref: -cm.ref / ref.slope, est: -cm.est / est.slope } : null
+    });
+  });
+
+  // estimate polars at each distinct reference condition (for charts)
+  const curves = [];
+  rows.forEach((r) => {
+    const key = `${(r.c.mach ?? 0).toFixed(2)}|${Math.round((r.c.alt ?? 0) / 50)}|${(r.vlm.Sref).toFixed(4)}`;
+    if (curves.some((cv) => cv.key === key) || curves.length >= 3) return;
+    const res = computeFlightAero({ ...base, mach: r.c.mach, aoa: 0, sideslip: 0, altitude: r.c.alt || 0,
+      sRefOverride: r.c.Sref > 0 ? r.c.Sref : base.sRefOverride, cRefOverride: r.c.cRef > 0 ? r.c.cRef : base.cRefOverride });
+    curves.push({ key, mach: r.c.mach, alt: r.c.alt || 0, polar: res.polar.filter((p) => p.aoa <= 20) });
+  });
+
+  const vlmMs = median(rows.map((r) => r.ms));
+  const refWall = median(rows.map((r) => r.c.wallTimeS).filter((x) => x !== null && x > 0));
+  const runtime = {
+    perConditionMs: vlmMs,
+    geometrySetupMs: an.ms ?? null,
+    refWallS: refWall,
+    speedupPerCondition: refWall && vlmMs ? (refWall * 1000) / Math.max(vlmMs, 1e-3) : null,
+    speedupIncludingSetup: refWall && vlmMs && an.ms ? (refWall * 1000) / (vlmMs + an.ms) : null
+  };
+  return {
+    rows, summary, slopes, runtime, curves,
+    meta: {
+      ...meta,
+      bands: AGREEMENT_BANDS,
+      geometry: {
+        spanM: an.ref.b * base.metersPerUnit, macM: an.ref.c * base.metersPerUnit, sAutoM2: an.ref.S * base.metersPerUnit ** 2,
+        AR: an.ref.AR, sweepDeg: an.ref.sweepDeg, tc: an.ref.tc, wetAreaM2: an.wetArea * base.metersPerUnit ** 2, panels: an.nPanels,
+        xNpPctMac: ((an.ref.xNP - an.ref.xLEmac) / an.ref.c) * 100
+      }
+    }
+  };
+}
+
+function validationToCSV(v) {
+  const head = ['case', 'source', 'label', 'file', 'mach', 'aoa_deg', 'beta_deg', 'altitude_m', 'S_ref_m2', 'c_ref_m',
+    'CL_ref', 'CL_est', 'dCL', 'CL_err_pct', 'CD_ref', 'CD_est', 'dCD_counts', 'CD_err_pct', 'CM_ref', 'CM_est', 'LD_ref', 'LD_est', 'LD_err_pct',
+    'CLalpha_est_per_deg', 'CMalpha_est_per_deg', 'est_runtime_ms', 'ref_wall_time_s', 'ref_status', 'ref_cells', 'ref_geometry_mode', 'flags'];
+  const f = (x, d = 6) => (x === null || x === undefined || !Number.isFinite(x) ? '' : (+x.toFixed(d)).toString());
+  const q = (s) => `"${String(s ?? '').replace(/"/g, '""')}"`;
+  const lines = [head.join(',')];
+  v.rows.forEach((r, i) => {
+    const c = r.c;
+    lines.push([i + 1, q(c.source), q(c.label), q(c.file), f(c.mach, 4), f(c.aoa, 3), f(c.beta, 3), f(c.alt, 1), f(r.vlm.Sref, 6), f(r.vlm.cRef, 6),
+      f(c.CL), f(r.vlm.CL), f(r.dCL), f(r.pCL, 2), f(c.CD), f(r.vlm.CD), f(r.dCD === null ? null : r.dCD * 1e4, 1), f(r.pCD, 2),
+      f(c.CM), f(c.CM === null ? null : r.vlm.CM), f(r.refLD, 3), f(r.vlm.LD, 3), f(r.pLD, 2),
+      f(r.vlm.CLa), f(r.vlm.CMa), f(r.ms, 3), f(c.wallTimeS, 1), q(c.status), f(c.cells, 0), q(c.geometryMode), q(r.flags.join('; '))].join(','));
+  });
+  return lines.join('\n');
+}
+
+function validationToJSON(v) {
+  const r6 = (x) => (x === null || x === undefined || !Number.isFinite(x) ? null : +x.toPrecision(6));
+  return {
+    schema: 'aeroflow-validation/1',
+    generated: new Date().toISOString(),
+    tool: v.meta.tool || 'AeroFlow MCP Studio',
+    model: v.meta.model || null,
+    method: {
+      estimate: 'Geometry-derived vortex-lattice method (planform and camber extracted from the uploaded mesh via a voxel signed-distance field), Trefftz-plane induced drag, flat-plate turbulent skin friction on the measured wetted area with a thickness form factor, Korn/Sears-Haack wave drag, empirical CLmax.',
+      agreementBandsPct: v.meta.bands,
+      momentReference: 'CM is compared about the same point as the reference: Fluent cases about the geometry bounding-box centre, other sources about 25 % MAC.'
+    },
+    geometry: Object.fromEntries(Object.entries(v.meta.geometry).map(([k, x]) => [k, r6(x)])),
+    runtime: Object.fromEntries(Object.entries(v.runtime).map(([k, x]) => [k, r6(x)])),
+    summary: Object.fromEntries(Object.entries(v.summary).map(([k, s]) => [k, s && Object.fromEntries(Object.entries(s).map(([a, b]) => [a, r6(b)]))])),
+    slopes: v.slopes.map((s) => ({
+      source: s.source, mach: r6(s.mach), altitude_m: r6(s.alt), points: s.n, alpha_range_deg: s.aRange,
+      CLalpha_per_deg: { reference: r6(s.CLa.ref), estimate: r6(s.CLa.est), error_pct: r6(s.CLa.pct) },
+      zero_lift_alpha_deg: { reference: r6(s.alpha0.ref), estimate: r6(s.alpha0.est) },
+      CMalpha_per_deg: s.CMa && { reference: r6(s.CMa.ref), estimate: r6(s.CMa.est) },
+      neutral_point_aft_of_moment_ref_cref: s.npShift && { reference: r6(s.npShift.ref), estimate: r6(s.npShift.est) }
+    })),
+    cases: v.rows.map((r) => ({
+      source: r.c.source, label: r.c.label, file: r.c.file,
+      conditions: { mach: r6(r.c.mach), aoa_deg: r6(r.c.aoa), sideslip_deg: r6(r.c.beta), altitude_m: r6(r.c.alt), ref_area_m2: r6(r.vlm.Sref), ref_chord_m: r6(r.vlm.cRef), velocity_ms: r6(r.vlm.V), reynolds: r6(r.vlm.Re) },
+      reference: { CL: r6(r.c.CL), CD: r6(r.c.CD), CM: r6(r.c.CM), L_over_D: r6(r.refLD), status: r.c.status || null, wall_time_s: r6(r.c.wallTimeS), cells: r6(r.c.cells), geometry_mode: r.c.geometryMode || null, moment_reference: r.c.momentRef },
+      estimate: { CL: r6(r.vlm.CL), CD: r6(r.vlm.CD), CD0: r6(r.vlm.cd0), CDi: r6(r.vlm.cdi), CDw: r6(r.vlm.cdw), CM: r6(r.vlm.CM), L_over_D: r6(r.vlm.LD), CLalpha_per_deg: r6(r.vlm.CLa), CMalpha_per_deg: r6(r.vlm.CMa), runtime_ms: r6(r.ms) },
+      error: { dCL: r6(r.dCL), CL_pct: r6(r.pCL), dCD_counts: r6(r.dCD === null ? null : r.dCD * 1e4), CD_pct: r6(r.pCD), dCM: r6(r.dCM), LD_pct: r6(r.pLD) },
+      grade: r.grade,
+      flags: r.flags
+    }))
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1L. PAYLOAD & CG — mass build-up, static margin, payload drag, trim
+// ---------------------------------------------------------------------------
+const PAYLOAD_PRESETS = [
+  { name: 'EO gimbal camera', massKg: 0.30, cdaCm2: 25 },
+  { name: 'Thermal camera', massKg: 0.18, cdaCm2: 15 },
+  { name: 'Galvo laser turret', massKg: 0.45, cdaCm2: 35 },
+  { name: 'Extra battery (internal)', massKg: 0.35, cdaCm2: 0 },
+  { name: 'Custom item', massKg: 0.10, cdaCm2: 0 }
+];
+
+// aero = computeFlightAero at the current flight condition (its polar is at that Mach/altitude)
+// cfg: { emptyMassKg, emptyCgMm, items:[{name, massKg, xMm, cdaCm2, on}], control: 'elevon'|'elevator',
+//       flapChordPct (control chord % of its surface), flapSpanPct (elevons), tailVolume (elevator) }
+function computeMassBalance(an, aero, mpu, cfg) {
+  const g0 = 9.80665;
+  const macMm = an.ref.c * mpu * 1000;
+  const xLEmacMm = (an.ref.xLEmac - an.bbox.min[0]) * mpu * 1000;
+  const lengthMm = an.length * mpu * 1000;
+  const npPct = aero.xNpFraction * 100;
+  const pctOf = (xMm) => ((xMm - xLEmacMm) / macMm) * 100;
+  const items = (cfg.items || []).filter((it) => it.on !== false && it.massKg > 0 && Number.isFinite(it.xMm));
+  const m0 = Math.max(cfg.emptyMassKg, 1e-6);
+  const M = m0 + items.reduce((s, it) => s + it.massKg, 0);
+  const xcgMm = (m0 * cfg.emptyCgMm + items.reduce((s, it) => s + it.massKg * it.xMm, 0)) / M;
+  const cgPct = pctOf(xcgMm), cg0Pct = pctOf(cfg.emptyCgMm);
+  const SM = npPct - cgPct, SM0 = npPct - cg0Pct;
+  const dragItems = (cfg.items || []).filter((it) => it.on !== false);
+  const dCD = dragItems.reduce((s, it) => s + Math.max(0, it.cdaCm2 || 0), 0) * 1e-4 / aero.Sref;
+
+  const q = aero.dynamicPressure, S = aero.Sref;
+  const W = M * g0, W0 = m0 * g0;
+  const CLreq = W / (q * S), CLreq0 = W0 / (q * S);
+  const Vstall = Math.sqrt((2 * W) / (aero.density * S * Math.max(aero.CLmax, 0.05)));
+  const Vstall0 = Math.sqrt((2 * W0) / (aero.density * S * Math.max(aero.CLmax, 0.05)));
+
+  const pol = aero.polar;
+  let iPeak = 0;
+  pol.forEach((p, i) => { if (p.aoa >= -2 && p.CL > pol[iPeak].CL) iPeak = i; });
+  const atCL = (cl) => {
+    for (let i = 1; i <= iPeak; i++) {
+      const a = pol[i - 1], b = pol[i];
+      if ((a.CL - cl) * (b.CL - cl) <= 0 && b.CL !== a.CL) {
+        const t = (cl - a.CL) / (b.CL - a.CL);
+        const L = (k) => a[k] + t * (b[k] - a[k]);
+        return { aoa: L('aoa'), CL: cl, CD: L('CD'), CM: L('CM'), CLa: ((b.CL - a.CL) * 180) / Math.PI };
+      }
+    }
+    return null;
+  };
+  const op = atCL(CLreq), op0 = atCL(CLreq0);
+  const cmac_c = macMm / 1000 / aero.cRef;
+  const cmAboutCg = (pt, cgP) => pt.CM + pt.CL * (cgP / 100 - 0.25) * cmac_c;
+
+  // Elevon effectiveness (thin-airfoil plain flap on the MAC strip, 0.8 empirical factor)
+  const E = Math.min(0.6, Math.max(0.05, (cfg.flapChordPct || (cfg.control === 'elevator' ? 35 : 20)) / 100));
+  const spanFrac = Math.min(1, Math.max(0.05, (cfg.flapSpanPct || 50) / 100));
+  const th = Math.acos(2 * E - 1);
+  const tau = 1 - (th - Math.sin(th)) / Math.PI;
+  const dcm4 = -0.5 * Math.sin(th) * (1 - Math.cos(th));
+  const trimAt = (pt, cgP) => {
+    if (!pt) return null;
+    const CMcg = cmAboutCg(pt, cgP);
+    const CLa = pt.CLa > 0.5 ? pt.CLa : 2 * Math.PI * 0.7;
+    const Cmd = cfg.control === 'elevator'
+      // tail elevator: Cmδ = −a_t·τ·η·V_H (a_t for a tail of aspect ratio ≈ 4, η = 0.9)
+      ? -((2 * Math.PI * 4) / 6) * tau * 0.9 * Math.max(0.05, cfg.tailVolume || 0.45)
+      // elevons on the wing trailing edge: lift increment at c/4 plus the flap's own c/4 moment
+      : spanFrac * 0.8 * (CLa / (2 * Math.PI)) * cmac_c * (2 * Math.PI * tau * (cgP / 100 - 0.25) + dcm4); // per rad
+    const dRad = Math.abs(Cmd) > 1e-6 ? -CMcg / Cmd : NaN;
+    const CDt = pt.CD;
+    return { aoa: pt.aoa, CL: pt.CL, CD: CDt, CMcg, Cmd: Cmd * Math.PI / 180, deltaDeg: (dRad * 180) / Math.PI };
+  };
+  const trim = trimAt(op, cgPct), trim0 = trimAt(op0, cg0Pct);
+  const LD = trim ? trim.CL / (trim.CD + dCD) : null;
+  const LDclean = trim ? trim.CL / trim.CD : null;
+  const LD0 = trim0 ? trim0.CL / trim0.CD : null;
+
+  const warnings = [];
+  if (SM < 0) warnings.push({ level: 'bad', text: `CG is ${(-SM).toFixed(1)}% MAC behind the neutral point: statically unstable in pitch.` });
+  else if (SM < 5) warnings.push({ level: 'warn', text: `Static margin ${SM.toFixed(1)}% MAC is below the usual 5% minimum.` });
+  else if (SM > 30) warnings.push({ level: 'warn', text: `Static margin ${SM.toFixed(1)}% MAC: very nose-heavy, expect large trim deflection and drag.` });
+  if (!op) warnings.push({ level: 'bad', text: `Needs CL ${CLreq.toFixed(2)} for level flight at ${aero.velocity.toFixed(1)} m/s, above CLmax ${aero.CLmax.toFixed(2)}: fly faster than the stall speed ${Vstall.toFixed(1)} m/s.` });
+  else if (op.aoa > (aero.aStallDeg || 14) - 3) warnings.push({ level: 'warn', text: `Level flight needs α ${op.aoa.toFixed(1)}°, within 3° of stall.` });
+  if (trim && Number.isFinite(trim.deltaDeg) && Math.abs(trim.deltaDeg) > 15) warnings.push({ level: 'warn', text: `Trim needs ${Math.abs(trim.deltaDeg).toFixed(0)}° of elevon: beyond the linear range; move the CG or add reflex.` });
+  items.forEach((it) => {
+    if (it.xMm < 0 || it.xMm > lengthMm) warnings.push({ level: 'warn', text: `"${it.name}" is outside the airframe (x = ${it.xMm.toFixed(0)} mm, length ${lengthMm.toFixed(0)} mm).` });
+  });
+
+  return {
+    M, m0, W, xcgMm, cgPct, cg0Pct, npPct, SM, SM0, macMm, xLEmacMm, lengthMm,
+    xNpMm: xLEmacMm + (npPct / 100) * macMm,
+    dCD, dCDcounts: dCD * 1e4, CLreq, CLreq0, Vstall, Vstall0,
+    trim, trim0, LD, LDclean, LD0, flap: { E, spanFrac, tau, control: cfg.control === 'elevator' ? 'elevator' : 'elevon' }, warnings, items
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1M. SAMPLE AIRFRAMES — procedurally lofted, closed surfaces (CAD frame, mm:
+//     X aft from the nose, Y span, Z up). Exported as binary STL.
+// ---------------------------------------------------------------------------
+function nacaSection(m, p, t, n) {
+  // closed-trailing-edge NACA 4-digit ring: TE → upper → LE → lower → (TE)
+  const yc = (u) => (m <= 0 ? 0 : u < p ? (m / (p * p)) * (2 * p * u - u * u) : (m / ((1 - p) ** 2)) * (1 - 2 * p + 2 * p * u - u * u));
+  const yt = (u) => 5 * t * (0.2969 * Math.sqrt(u) - 0.126 * u - 0.3516 * u * u + 0.2843 * u ** 3 - 0.1036 * u ** 4);
+  const ring = [];
+  for (let j = n; j >= 0; j--) { const u = 0.5 * (1 - Math.cos((Math.PI * j) / n)); ring.push([u, yc(u) + yt(u)]); }
+  for (let j = 1; j < n; j++) { const u = 0.5 * (1 - Math.cos((Math.PI * j) / n)); ring.push([u, yc(u) - yt(u)]); }
+  return ring;
+}
+
+function _loftRings(out, rings, capStart = true, capEnd = true) {
+  const n = rings[0].length;
+  const tri = (a, b, c) => out.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+  for (let i = 0; i < rings.length - 1; i++) {
+    const A = rings[i], B = rings[i + 1];
+    for (let j = 0; j < n; j++) {
+      const j1 = (j + 1) % n;
+      tri(A[j], A[j1], B[j1]);
+      tri(A[j], B[j1], B[j]);
+    }
+  }
+  const cent = (R) => R.reduce((s, p) => [s[0] + p[0] / n, s[1] + p[1] / n, s[2] + p[2] / n], [0, 0, 0]);
+  if (capStart) { const R = rings[0], c = cent(R); for (let j = 0; j < n; j++) tri(c, R[(j + 1) % n], R[j]); }
+  if (capEnd) { const R = rings[rings.length - 1], c = cent(R); for (let j = 0; j < n; j++) tri(c, R[j], R[(j + 1) % n]); }
+}
+
+function _orientOutward(arr, start) {
+  // flip a closed body if its signed volume is negative
+  let v = 0;
+  for (let i = start; i < arr.length; i += 9) {
+    const [ax, ay, az, bx, by, bz, cx, cy, cz] = arr.slice(i, i + 9);
+    v += ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx);
+  }
+  if (v < 0) {
+    for (let i = start; i < arr.length; i += 9) {
+      for (let k = 0; k < 3; k++) { const t = arr[i + 3 + k]; arr[i + 3 + k] = arr[i + 6 + k]; arr[i + 6 + k] = t; }
+    }
+  }
+}
+
+// Lifting surface. Horizontal: spans ±b/2 in Y. Vertical: spans 0..b in Z at lateral offset y0.
+function _liftingSurface(out, o) {
+  const start = out.length;
+  const ring = nacaSection(o.m || 0, o.p || 0.4, o.t, o.nc || 24);
+  const half = o.vertical ? o.b : o.b / 2;
+  const ns = o.ns || 16;
+  const tanS = Math.tan(((o.sweepDeg || 0) * Math.PI) / 180), tanD = Math.tan(((o.dihedralDeg || 0) * Math.PI) / 180);
+  const params = o.vertical ? Array.from({ length: ns + 1 }, (_, i) => i / ns) : Array.from({ length: 2 * ns + 1 }, (_, i) => -1 + i / ns);
+  const rings = params.map((s) => {
+    const a = Math.abs(s);
+    const c = o.cRoot + (o.cTip - o.cRoot) * a;
+    const xle = o.xLE + a * half * tanS;
+    const tw = (((o.incidenceDeg || 0) + (o.twistTipDeg || 0) * a) * Math.PI) / 180;
+    const ct = Math.cos(tw), st = Math.sin(tw);
+    return ring.map(([u, v]) => {
+      let x = (u - 0.25) * c, z = v * c;
+      if (!o.vertical) { const xr = x * ct + z * st, zr = z * ct - x * st; x = xr; z = zr; }
+      x += xle + 0.25 * c;
+      return o.vertical ? [x, (o.y0 || 0) + z, (o.z0 || 0) + s * half] : [x, s * half, (o.z0 || 0) + a * half * tanD + z];
+    });
+  });
+  _loftRings(out, rings);
+  _orientOutward(out, start);
+}
+
+function _bodyOfRevolution(out, o) {
+  const start = out.length;
+  const nr = o.nr || 24, nx = o.nx || 48;
+  const rings = [];
+  for (let i = 1; i < nx; i++) {
+    const s = 0.5 * (1 - Math.cos((Math.PI * i) / nx));
+    const x = o.x0 + s * o.L;
+    const r = o.radius(s);
+    rings.push(Array.from({ length: nr }, (_, k) => {
+      const ph = (2 * Math.PI * k) / nr;
+      return [x, (o.y0 || 0) + r * Math.cos(ph), (o.z0 || 0) + r * Math.sin(ph)];
+    }));
+  }
+  _loftRings(out, rings, true, true);
+  _orientOutward(out, start);
+}
+
+const SAMPLE_AIRFRAMES = [
+  { id: 'conventional', fileName: 'Sample_Conventional_UAV_2m.stl', label: 'Conventional UAV', badge: '2.0 m span · tail' },
+  { id: 'flyingwing', fileName: 'Sample_FlyingWing_1p5m.stl', label: 'Flying wing', badge: '1.5 m span · winglets' }
+];
+
+function buildSampleAirframe(id) {
+  const out = [];
+  if (id === 'flyingwing') {
+    _bodyOfRevolution(out, { x0: 0, L: 560, z0: 10, radius: (s) => 58 * Math.pow(Math.sin(Math.PI * s), 0.55) });
+    _liftingSurface(out, { xLE: 140, b: 1500, cRoot: 380, cTip: 150, sweepDeg: 26, dihedralDeg: 1.5, t: 0.11, m: 0.015, p: 0.35, incidenceDeg: 2, twistTipDeg: -5, z0: 8, ns: 20 });
+    const tanS = Math.tan((26 * Math.PI) / 180);
+    const xTip = 140 + 750 * tanS, zTip = 8 + 750 * Math.tan((1.5 * Math.PI) / 180);
+    [-1, 1].forEach((side) => _liftingSurface(out, { vertical: true, xLE: xTip + 10, y0: side * 748, z0: zTip, b: 130, cRoot: 135, cTip: 80, sweepDeg: 38, t: 0.08, ns: 6, nc: 16 }));
+  } else {
+    _bodyOfRevolution(out, {
+      x0: 0, L: 1300, radius: (s) => {
+        if (s < 0.22) return 65 * Math.sqrt(1 - ((0.22 - s) / 0.22) ** 2);
+        if (s < 0.55) return 65;
+        return 65 - (65 - 16) * Math.pow((s - 0.55) / 0.45, 1.2);
+      }
+    });
+    _liftingSurface(out, { xLE: 400, b: 2000, cRoot: 250, cTip: 170, sweepDeg: 2, dihedralDeg: 3, t: 0.12, m: 0.02, p: 0.4, incidenceDeg: 2, twistTipDeg: -2, z0: 28, ns: 22 });
+    _liftingSurface(out, { xLE: 1110, b: 560, cRoot: 150, cTip: 105, sweepDeg: 10, t: 0.10, incidenceDeg: -0.3, z0: 6, ns: 10, nc: 18 });
+    _liftingSurface(out, { vertical: true, xLE: 1080, y0: 0, z0: 12, b: 230, cRoot: 190, cTip: 110, sweepDeg: 32, t: 0.10, ns: 8, nc: 18 });
+  }
+  return new Float32Array(out);
+}
+
+function trianglesToBinarySTL(pos, header = 'AeroFlow sample airframe (mm)') {
+  const n = pos.length / 9;
+  const buf = new ArrayBuffer(84 + 50 * n);
+  const dv = new DataView(buf);
+  for (let i = 0; i < Math.min(80, header.length); i++) dv.setUint8(i, header.charCodeAt(i) & 0x7f);
+  dv.setUint32(80, n, true);
+  let o = 84;
+  for (let t = 0; t < n; t++) {
+    const b = t * 9;
+    const ux = pos[b + 3] - pos[b], uy = pos[b + 4] - pos[b + 1], uz = pos[b + 5] - pos[b + 2];
+    const vx = pos[b + 6] - pos[b], vy = pos[b + 7] - pos[b + 1], vz = pos[b + 8] - pos[b + 2];
+    let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const l = Math.hypot(nx, ny, nz) || 1;
+    nx /= l; ny /= l; nz /= l;
+    [nx, ny, nz].forEach((v, k) => dv.setFloat32(o + 4 * k, v, true));
+    for (let k = 0; k < 9; k++) dv.setFloat32(o + 12 + 4 * k, pos[b + k], true);
+    o += 50;
+  }
+  return buf;
 }
 
 // ============================================================================
@@ -2490,6 +3108,48 @@ def _finish_report(ctx, result):
         return f"PDF report failed: {exc}"
 
 
+def _json_safe(o):
+    if isinstance(o, dict):
+        return {str(k): _json_safe(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_json_safe(v) for v in o]
+    if isinstance(o, (bool, np.bool_)):
+        return bool(o)
+    if isinstance(o, (int, np.integer)):
+        return int(o)
+    if isinstance(o, (float, np.floating)):
+        f = float(o)
+        return f if math.isfinite(f) else None
+    if o is None or isinstance(o, str):
+        return o
+    return str(o)
+
+
+def _write_results_json(json_path, ctx, result):
+    """Machine-readable results for the AeroFlow app's Validate tab. Never raises."""
+    try:
+        payload = {
+            "schema": "aeroflow-cfd-result/1",
+            "generator": "AeroFlow MCP aero_mcp_server.py",
+            "created": datetime.datetime.now().isoformat(timespec="seconds"),
+            "cad_file": os.path.basename(ctx["cad_file"]),
+            "wall_time_s": result.get("wall_time_s"),
+            "conditions": result.get("conditions"),
+            "moment_reference": "geometry bounding-box centre; nose-up positive about the span axis",
+            "atmosphere": {k: ctx["atmosphere"].get(k) for k in ("T_inf_K", "p_inf_Pa", "rho_inf", "U_inf_ms", "q_inf_Pa", "Re_c")},
+            "result": {k: v for k, v in result.items() if k not in ("conditions", "results_json")},
+            "app_estimate": APP_ESTIMATE or None,
+            "notes": list(ctx.get("notes") or []),
+        }
+        with open(json_path, "w", encoding="utf-8") as fh:
+            json.dump(_json_safe(payload), fh, indent=2)
+        print(f"[AeroFlow MCP] Results JSON written: {json_path} (import it in the app's Validate tab)")
+        return json_path
+    except Exception as exc:
+        print(f"[AeroFlow MCP] Results JSON failed: {exc}")
+        return f"Results JSON failed: {exc}"
+
+
 def _mark_aircraft_interior_dead(wtm, notes):
     """
     The aircraft surface encloses its own (hollow) volume, which Fluent would otherwise mesh as a
@@ -2925,10 +3585,16 @@ def run_automated_external_aero_cfd(
     result.update(report_ctx["coefficients"])
     if len(report_ctx["attempts"]) > 1:
         result["attempts"] = report_ctx["attempts"]
+    inp = report_ctx["inputs"]
+    result["conditions"] = {k: inp[k] for k in ("mach", "aoa_deg", "sideslip_deg", "altitude_m", "ref_area_m2",
+                                                "ref_chord_m", "turbulence_model", "target_y_plus")}
+    result["wall_time_s"] = round(time.time() - report_ctx["t0"], 1)
     if write_pdf_report:
         report_ctx["status"] = result["status"]
         report_ctx["error"] = result.get("detail")
         result["pdf_report"] = _finish_report(report_ctx, result)
+    result["results_json"] = _write_results_json(
+        os.path.splitext(report_ctx["cad_file"])[0] + "_AeroFlow_Results.json", report_ctx, result)
     return result
 
 
@@ -3231,6 +3897,232 @@ function buildAuditPdf(audit, meta) {
 }
 
 // ============================================================================
+// 3C. VALIDATION REPORT PDF (printable, light theme — for grant / review appendices)
+// ============================================================================
+function downloadBlob(blob, fileName) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = fileName;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+const SOURCE_COLORS = { 'Fluent RANS': '#dc2626', 'Other CFD': '#7c3aed', 'Wind tunnel': '#059669', 'Flight test': '#d97706' };
+const GRADE_COLORS = { good: '#059669', fair: '#d97706', poor: '#dc2626' };
+
+function drawXYChart(ctx, x, y, w, h, o) {
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = '#cbd5e1'; ctx.lineWidth = 1.5; ctx.strokeRect(x, y, w, h);
+  ctx.fillStyle = '#0f172a'; ctx.font = 'bold 16px Segoe UI, sans-serif'; ctx.fillText(o.title, x + 16, y + 28);
+  const pl = x + 70, pr = x + w - 18, pt = y + 46, pb = y + h - 50;
+  const xs = [], ys = [];
+  o.lines.forEach((l) => l.pts.forEach(([a, b]) => { if (Number.isFinite(a) && Number.isFinite(b)) { xs.push(a); ys.push(b); } }));
+  o.points.forEach((p) => p.pts.forEach(([a, b]) => { if (Number.isFinite(a) && Number.isFinite(b)) { xs.push(a); ys.push(b); } }));
+  if (!xs.length) { ctx.fillStyle = '#64748b'; ctx.font = '14px Segoe UI, sans-serif'; ctx.fillText('No data', x + w / 2 - 24, y + h / 2); return; }
+  let x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  if (o.xZero) x0 = Math.min(0, x0);
+  if (x1 - x0 < 1e-9) { x0 -= 1; x1 += 1; }
+  if (y1 - y0 < 1e-9) { y0 -= 0.1; y1 += 0.1; }
+  const px = 0.04 * (x1 - x0), py = 0.08 * (y1 - y0);
+  x0 -= px; x1 += px; y0 -= py; y1 += py;
+  const X = (v) => pl + ((v - x0) / (x1 - x0)) * (pr - pl);
+  const Y = (v) => pb - ((v - y0) / (y1 - y0)) * (pb - pt);
+  const fmt = (v, span) => (span < 0.2 ? v.toFixed(3) : span < 2 ? v.toFixed(2) : span < 20 ? v.toFixed(1) : v.toFixed(0));
+  ctx.font = '12px Consolas, monospace'; ctx.lineWidth = 1;
+  for (let g = 0; g <= 5; g++) {
+    const vy = y0 + (g / 5) * (y1 - y0), vx = x0 + (g / 5) * (x1 - x0);
+    ctx.strokeStyle = '#e2e8f0';
+    ctx.beginPath(); ctx.moveTo(pl, Y(vy)); ctx.lineTo(pr, Y(vy)); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(X(vx), pt); ctx.lineTo(X(vx), pb); ctx.stroke();
+    ctx.fillStyle = '#64748b';
+    ctx.fillText(fmt(vy, y1 - y0), x + 8, Y(vy) + 4);
+    ctx.fillText(fmt(vx, x1 - x0), X(vx) - 14, pb + 18);
+  }
+  ctx.strokeStyle = '#94a3b8'; ctx.strokeRect(pl, pt, pr - pl, pb - pt);
+  ctx.fillStyle = '#334155'; ctx.font = '13px Segoe UI, sans-serif';
+  ctx.fillText(o.xLabel, (pl + pr) / 2 - ctx.measureText(o.xLabel).width / 2, pb + 38);
+  ctx.save(); ctx.translate(x + 22, (pt + pb) / 2 + 20); ctx.rotate(-Math.PI / 2); ctx.fillText(o.yLabel, 0, 0); ctx.restore();
+  ctx.save(); ctx.beginPath(); ctx.rect(pl, pt, pr - pl, pb - pt); ctx.clip();
+  o.lines.forEach((l) => {
+    ctx.strokeStyle = l.color; ctx.lineWidth = 2.4; ctx.setLineDash(l.dash || []);
+    ctx.beginPath();
+    l.pts.forEach(([a, b], i) => (i ? ctx.lineTo(X(a), Y(b)) : ctx.moveTo(X(a), Y(b))));
+    ctx.stroke(); ctx.setLineDash([]);
+  });
+  o.points.forEach((p) => {
+    p.pts.forEach(([a, b]) => {
+      if (!Number.isFinite(a) || !Number.isFinite(b)) return;
+      ctx.fillStyle = p.color; ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(X(a), Y(b), 6, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
+    });
+  });
+  ctx.restore();
+  const leg = [...o.lines.map((l) => ({ ...l, kind: 'line' })), ...o.points.map((p) => ({ ...p, kind: 'pt' }))];
+  ctx.font = '12px Segoe UI, sans-serif';
+  leg.forEach((l, i) => {
+    const lx = pl + 10, ly = pt + 14 + i * 18;
+    ctx.fillStyle = 'rgba(255,255,255,0.85)'; ctx.fillRect(lx - 4, ly - 11, ctx.measureText(l.label).width + 34, 17);
+    if (l.kind === 'line') { ctx.strokeStyle = l.color; ctx.lineWidth = 2.4; ctx.setLineDash(l.dash || []); ctx.beginPath(); ctx.moveTo(lx, ly - 3); ctx.lineTo(lx + 20, ly - 3); ctx.stroke(); ctx.setLineDash([]); }
+    else { ctx.fillStyle = l.color; ctx.beginPath(); ctx.arc(lx + 10, ly - 3, 5, 0, 2 * Math.PI); ctx.fill(); }
+    ctx.fillStyle = '#0f172a'; ctx.fillText(l.label, lx + 26, ly + 1);
+  });
+}
+
+function buildValidationPdf(v, meta) {
+  const W = 1224, H = 1584, M = 56;
+  const pages = [];
+  const newPage = (title) => {
+    const c = document.createElement('canvas'); c.width = W; c.height = H;
+    const x = c.getContext('2d');
+    x.fillStyle = '#ffffff'; x.fillRect(0, 0, W, H);
+    x.fillStyle = '#0f172a'; x.font = 'bold 26px Segoe UI, sans-serif'; x.fillText(title, M, 62);
+    x.fillStyle = '#475569'; x.font = '14px Consolas, monospace';
+    x.fillText(`${meta.fileName}  ·  ${meta.generatedAt}  ·  ${meta.tool || 'AeroFlow MCP Studio'}`, M, 90);
+    x.fillStyle = '#0284c7'; x.fillRect(M, 104, W - 2 * M, 3);
+    pages.push(c);
+    return x;
+  };
+  const f = (val, d) => (val === null || val === undefined || !Number.isFinite(val) ? '—' : val.toFixed(d));
+  const sgn = (val, d) => (val === null || val === undefined || !Number.isFinite(val) ? '—' : `${val >= 0 ? '+' : ''}${val.toFixed(d)}`);
+  const S = v.summary, R = v.runtime;
+
+  // ---- page 1: summary, charts, slopes -------------------------------------
+  let c = newPage('Validation Report — fast estimate vs reference data');
+  const sources = [...new Set(v.rows.map((r) => r.c.source))];
+  const kpis = [
+    { k: 'Reference cases', val: `${v.rows.length}`, sub: sources.join(', ') },
+    { k: 'CL error (mean |Δ|)', val: S.pCL ? `${S.pCL.mae.toFixed(1)}%` : '—', sub: S.pCL ? `bias ${sgn(S.pCL.bias, 1)}% · max ${S.pCL.max.toFixed(0)}%` : '', grade: S.pCL && gradeOf(S.pCL.mae, AGREEMENT_BANDS.CL) },
+    { k: 'CD error (mean |Δ|)', val: S.pCD ? `${S.pCD.mae.toFixed(1)}%` : '—', sub: S.dCD ? `bias ${sgn(S.dCD.bias * 1e4, 0)} counts` : '', grade: S.pCD && gradeOf(S.pCD.mae, AGREEMENT_BANDS.CD) },
+    { k: 'L/D error (mean |Δ|)', val: S.pLD ? `${S.pLD.mae.toFixed(1)}%` : '—', sub: S.pLD ? `bias ${sgn(S.pLD.bias, 1)}%` : '', grade: S.pLD && gradeOf(S.pLD.mae, AGREEMENT_BANDS.LD) },
+    { k: 'Estimate runtime', val: R.perConditionMs !== null ? `${R.perConditionMs < 1 ? R.perConditionMs.toFixed(2) : R.perConditionMs.toFixed(0)} ms` : '—', sub: R.speedupIncludingSetup ? `${Math.round(R.speedupIncludingSetup).toLocaleString()}× faster incl. setup` : R.geometrySetupMs ? `+ ${R.geometrySetupMs} ms one-time setup` : '' }
+  ];
+  const bw = (W - 2 * M - 4 * 14) / 5;
+  kpis.forEach((k, i) => {
+    const bx = M + i * (bw + 14), by = 128;
+    c.fillStyle = '#f8fafc'; c.fillRect(bx, by, bw, 108);
+    c.strokeStyle = k.grade ? GRADE_COLORS[k.grade] : '#cbd5e1'; c.lineWidth = 2; c.strokeRect(bx, by, bw, 108);
+    c.fillStyle = '#475569'; c.font = 'bold 13px Segoe UI, sans-serif'; c.fillText(k.k, bx + 14, by + 26);
+    c.fillStyle = k.grade ? GRADE_COLORS[k.grade] : '#0f172a'; c.font = 'bold 32px Consolas, monospace'; c.fillText(k.val, bx + 14, by + 66);
+    c.fillStyle = '#64748b'; c.font = '12px Segoe UI, sans-serif';
+    wrapText(c, k.sub, bx + 14, by + 88, bw - 24, 15);
+  });
+
+  const bySource = sources.map((s) => ({ s, rows: v.rows.filter((r) => r.c.source === s) }));
+  const estLines = v.curves.map((cv, i) => ({ label: `AeroFlow estimate · M ${cv.mach.toFixed(2)}${v.curves.length > 1 ? `, ${Math.round(cv.alt)} m` : ''}`, color: ['#0284c7', '#0ea5e9', '#7dd3fc'][i], dash: i ? [8, 5] : [], pts: cv.polar.map((p) => [p.aoa, p.CL]) }));
+  drawXYChart(c, M, 262, 545, 430, {
+    title: 'Lift curve: CL vs α', xLabel: 'α [deg]', yLabel: 'CL',
+    lines: estLines,
+    points: bySource.map(({ s, rows }) => ({ label: s, color: SOURCE_COLORS[s] || '#334155', pts: rows.filter((r) => r.c.CL !== null).map((r) => [r.c.aoa, r.c.CL]) }))
+  });
+  drawXYChart(c, M + 567, 262, 545, 430, {
+    title: 'Drag polar: CL vs CD', xLabel: 'CD', yLabel: 'CL', xZero: true,
+    lines: v.curves.map((cv, i) => { const pk = cv.polar.reduce((b, p) => (p.CL > b.CL ? p : b), cv.polar[0]); return { ...estLines[i], pts: cv.polar.filter((p) => p.aoa <= pk.aoa).map((p) => [p.CD, p.CL]) }; }),
+    points: bySource.map(({ s, rows }) => ({ label: s, color: SOURCE_COLORS[s] || '#334155', pts: rows.filter((r) => r.c.CL !== null && r.c.CD !== null).map((r) => [r.c.CD, r.c.CL]) }))
+  });
+
+  let y = 728;
+  c.fillStyle = '#0f172a'; c.font = 'bold 18px Segoe UI, sans-serif'; c.fillText('Stability & lift-curve derivatives', M, y);
+  y += 14;
+  if (v.slopes.length) {
+    const cols = [['Source', 0], ['Mach', 170], ['α range', 250], ['CLα ref /deg', 370], ['CLα est /deg', 500], ['Δ', 630], ['α0 ref / est', 700], ['CMα ref / est /deg', 860]];
+    c.fillStyle = '#e0f2fe'; c.fillRect(M, y, W - 2 * M, 30);
+    c.fillStyle = '#075985'; c.font = 'bold 13px Segoe UI, sans-serif';
+    cols.forEach(([t, dx]) => c.fillText(t, M + 10 + dx, y + 20));
+    y += 30;
+    v.slopes.slice(0, 5).forEach((s, i) => {
+      c.fillStyle = i % 2 ? '#ffffff' : '#f8fafc'; c.fillRect(M, y, W - 2 * M, 30);
+      c.fillStyle = '#0f172a'; c.font = '13px Consolas, monospace';
+      const vals = [s.source, f(s.mach, 3), `${f(s.aRange[0], 1)}…${f(s.aRange[1], 1)}° (${s.n})`, f(s.CLa.ref, 4), f(s.CLa.est, 4), `${sgn(s.CLa.pct, 1)}%`,
+        `${f(s.alpha0.ref, 2)} / ${f(s.alpha0.est, 2)}°`, s.CMa ? `${f(s.CMa.ref, 4)} / ${f(s.CMa.est, 4)}` : 'no CM data'];
+      vals.forEach((t, k) => {
+        if (k === 5) c.fillStyle = GRADE_COLORS[gradeOf(s.CLa.pct, AGREEMENT_BANDS.CL)];
+        c.fillText(t, M + 10 + cols[k][1], y + 20);
+        c.fillStyle = '#0f172a';
+      });
+      y += 30;
+    });
+  } else {
+    c.fillStyle = '#64748b'; c.font = '14px Segoe UI, sans-serif';
+    y = wrapText(c, 'Add two or more reference points from one source at the same Mach and different α to compare lift-curve slope (CLα), zero-lift angle and pitch stability (CMα). Slopes are usually a fairer test of a vortex-lattice method than single points.', M, y + 18, W - 2 * M, 19) - 18;
+  }
+  y += 14;
+  const g = v.meta.geometry;
+  const firstRow = v.rows[0];
+  c.fillStyle = '#0f172a'; c.font = 'bold 18px Segoe UI, sans-serif'; c.fillText('Geometry & runtime', M, y + 18);
+  y += 30;
+  const info = [
+    ['Span / MAC', `${f(g.spanM, 3)} m / ${f(g.macM, 3)} m`, 'Estimate per condition', R.perConditionMs !== null ? `${f(R.perConditionMs, 2)} ms (VLM + 31-point polar)` : '—'],
+    ['S_ref (auto) / AR', `${f(g.sAutoM2, 4)} m² / ${f(g.AR, 2)}`, 'One-time geometry setup', R.geometrySetupMs !== null ? `${R.geometrySetupMs} ms (voxel SDF + lattice)` : '—'],
+    ['Sweep c/4 / t/c', `${f(g.sweepDeg, 1)}° / ${f(g.tc * 100, 1)}%`, 'Reference wall time (median)', R.refWallS ? `${f(R.refWallS, 0)} s` : 'not in the imported data'],
+    ['Wetted area / panels', `${f(g.wetAreaM2, 3)} m² / ${g.panels}`, 'Speed-up per condition', R.speedupPerCondition ? `${Math.round(R.speedupPerCondition).toLocaleString()}× (${Math.round(R.speedupIncludingSetup).toLocaleString()}× incl. setup)` : '—'],
+    ['Neutral point (estimate)', `${f(g.xNpPctMac, 1)}% MAC`, 'S_ref / c_ref used', firstRow ? `${f(firstRow.vlm.Sref, 4)} m² / ${f(firstRow.vlm.cRef, 4)} m` : '—']
+  ];
+  info.forEach((r, i) => {
+    c.fillStyle = i % 2 ? '#ffffff' : '#f8fafc'; c.fillRect(M, y, W - 2 * M, 30);
+    c.font = '13px Segoe UI, sans-serif'; c.fillStyle = '#475569'; c.fillText(r[0], M + 10, y + 20); c.fillText(r[2], M + 560, y + 20);
+    c.font = 'bold 13px Consolas, monospace'; c.fillStyle = '#0f172a'; c.fillText(r[1], M + 230, y + 20); c.fillText(r[3], M + 800, y + 20);
+    y += 30;
+  });
+  c.fillStyle = '#64748b'; c.font = '12px Segoe UI, sans-serif';
+  wrapText(c, `Agreement bands: CL good ≤ ${AGREEMENT_BANDS.CL.good}%, fair ≤ ${AGREEMENT_BANDS.CL.fair}%; CD and L/D good ≤ ${AGREEMENT_BANDS.CD.good}%, fair ≤ ${AGREEMENT_BANDS.CD.fair}% (typical conceptual-design accuracy of a vortex-lattice + empirical-drag method against RANS). Runtimes measured in this browser; reference wall time as reported by the reference run.`, M, H - 64, W - 2 * M, 16);
+
+  // ---- case table pages ------------------------------------------------------
+  const cols = [['#', 0], ['Source · label', 34], ['M', 300], ['α°', 368], ['CL ref', 424], ['CL est', 506], ['ΔCL', 588], ['CD ref', 664], ['CD est', 750], ['ΔCD', 836], ['L/D ref', 916], ['L/D est', 994], ['ΔL/D', 1070]];
+  const perPage = 30;
+  const allFlags = [];
+  for (let p0 = 0; p0 < v.rows.length || p0 === 0; p0 += perPage) {
+    c = newPage(`Case-by-case comparison${v.rows.length > perPage ? ` (${p0 / perPage + 1})` : ''}`);
+    let yy = 132;
+    c.fillStyle = '#e0f2fe'; c.fillRect(M, yy, W - 2 * M, 32);
+    c.fillStyle = '#075985'; c.font = 'bold 13px Segoe UI, sans-serif';
+    cols.forEach(([t, dx]) => c.fillText(t, M + 8 + dx, yy + 21));
+    yy += 32;
+    v.rows.slice(p0, p0 + perPage).forEach((r, i) => {
+      const idx = p0 + i + 1;
+      c.fillStyle = i % 2 ? '#ffffff' : '#f8fafc'; c.fillRect(M, yy, W - 2 * M, 32);
+      c.fillStyle = SOURCE_COLORS[r.c.source] || '#334155'; c.fillRect(M, yy, 5, 32);
+      c.font = '13px Consolas, monospace'; c.fillStyle = '#0f172a';
+      const name = `${r.c.source}${r.c.label ? ' · ' + r.c.label : ''}`;
+      const cells = [`${idx}${r.flags.length ? '*' : ''}`, name.length > 31 ? name.slice(0, 30) + '…' : name, f(r.c.mach, 3), f(r.c.aoa, 1),
+        f(r.c.CL, 4), f(r.vlm.CL, 4), r.pCL === null ? '—' : `${sgn(r.pCL, 1)}%`, f(r.c.CD, 5), f(r.vlm.CD, 5), r.pCD === null ? '—' : `${sgn(r.pCD, 1)}%`,
+        f(r.refLD, 2), f(r.vlm.LD, 2), r.pLD === null ? '—' : `${sgn(r.pLD, 1)}%`];
+      const gradeCol = { 6: r.grade.CL, 9: r.grade.CD, 12: r.grade.LD };
+      cells.forEach((t, k) => {
+        c.fillStyle = gradeCol[k] ? GRADE_COLORS[gradeCol[k]] : '#0f172a';
+        c.font = gradeCol[k] ? 'bold 13px Consolas, monospace' : '13px Consolas, monospace';
+        c.fillText(t, M + 8 + cols[k][1], yy + 21);
+      });
+      r.flags.forEach((fl) => allFlags.push(`Case ${idx}: ${fl}`));
+      yy += 32;
+    });
+    if (!v.rows.length) { c.fillStyle = '#64748b'; c.font = '14px Segoe UI, sans-serif'; c.fillText('No reference cases.', M, yy + 24); }
+    if (p0 + perPage >= v.rows.length) {
+      yy += 26;
+      c.fillStyle = '#0f172a'; c.font = 'bold 17px Segoe UI, sans-serif'; c.fillText('Notes on individual cases', M, yy); yy += 10;
+      c.fillStyle = '#334155'; c.font = '13px Segoe UI, sans-serif';
+      if (!allFlags.length) { c.fillText('None.', M, yy + 18); yy += 24; }
+      allFlags.slice(0, 14).forEach((t) => { yy = wrapText(c, `• ${t}`, M, yy + 18, W - 2 * M, 17) - 17; });
+      if (allFlags.length > 14) { c.fillText(`… ${allFlags.length - 14} more in the CSV/JSON export.`, M, yy + 18); yy += 18; }
+      yy += 34;
+      c.fillStyle = '#0f172a'; c.font = 'bold 17px Segoe UI, sans-serif'; c.fillText('Method and limitations', M, yy); yy += 6;
+      c.fillStyle = '#334155'; c.font = '13px Segoe UI, sans-serif';
+      [
+        'Estimate: vortex-lattice lift on the planform and camber extracted from the uploaded mesh (voxel signed-distance field), Trefftz-plane induced drag, turbulent flat-plate skin friction on the measured wetted area with a thickness form factor, Korn / Sears–Haack wave drag and an empirical CLmax / post-stall model. Each reference case is re-evaluated at its own Mach, α, β, altitude, S_ref and c_ref.',
+        'CM is compared about the same point as the reference: Fluent results from the AeroFlow script are about the geometry bounding-box centre, so the estimate is transferred there; other sources are taken as about 25 % MAC.',
+        'Expected behaviour: lift-curve slope and induced drag are usually the most reliable outputs; profile drag (skin friction, interference, laminar runs), CLmax and anything past stall are least reliable. A Fluent result on the rebuilt Student-licence geometry carries its own error (thickened trailing edges, coarse mesh) and is not ground truth.',
+        'Δ = estimate − reference; percentages relative to |reference|. ΔCD counts = 10⁴·ΔCD.'
+      ].forEach((t) => { yy = wrapText(c, t, M, yy + 22, W - 2 * M, 18); });
+    }
+    c.fillStyle = '#94a3b8'; c.font = '12px Consolas, monospace';
+    c.fillText(`Page ${pages.length}`, W - M - 60, H - 30);
+  }
+  pages[0].getContext('2d').fillStyle = '#94a3b8';
+  pages[0].getContext('2d').font = '12px Consolas, monospace';
+  pages[0].getContext('2d').fillText('Page 1', W - M - 60, H - 30);
+  return buildStandalonePDFBlob(pages.map((p) => p.toDataURL('image/jpeg', 0.93)));
+}
+
+// ============================================================================
 // 4. GPU SHADERS — surface Cp / Cf / oil-flow on the full-resolution mesh,
 //    animated streamlines. Everything is evaluated per-pixel on the GPU, so
 //    multi-million-triangle uploads stay interactive.
@@ -3410,6 +4302,74 @@ void main() {
 // ============================================================================
 // 5. SMALL THREE.JS HELPERS
 // ============================================================================
+// Orthographic, painter-sorted, flat-shaded projection of the model on a 2D canvas.
+// Used when WebGL is unavailable (viewport fallback and PDF snapshots).
+function renderModelProjection(ctx, w, h, model, view, opts = {}) {
+  const { bg = '#1b1e23', label = true, maxTris = 150000 } = opts;
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, w, h);
+  if (!model) return;
+  const P = model.positions;
+  const n = P.length / 9;
+  const norm = (v) => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const VIEWS = {
+    side: { f: [0, 0, 1], up: [0, 1, 0], name: 'Side view' },
+    top: { f: [0, 1, 0], up: [0, 0, -1], name: 'Top view' },
+    front: { f: [-1, 0, 0], up: [0, 1, 0], name: 'Front view' },
+    rear: { f: [1, 0.35, 0.25], up: [0, 1, 0], name: 'Rear view' },
+    iso: { f: [-0.85, 0.75, 1.0], up: [0, 1, 0], name: 'Isometric view' }
+  };
+  const V = VIEWS[view] || VIEWS.iso;
+  const f = norm(V.f);
+  const r = norm(cross(V.up, f));
+  const u = cross(f, r);
+  const Lt = norm([f[0] + 0.5 * u[0] + 0.3 * r[0], f[1] + 0.5 * u[1] + 0.3 * r[1], f[2] + 0.5 * u[2] + 0.3 * r[2]]);
+  const stride = Math.max(1, Math.ceil(n / maxTris));
+  const m = Math.ceil(n / stride);
+  const sx = new Float32Array(m * 3), sy = new Float32Array(m * 3), depth = new Float32Array(m), shade = new Float32Array(m);
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (let k = 0, t = 0; t < n; t += stride, k++) {
+    const b = t * 9;
+    let d = 0;
+    for (let j = 0; j < 3; j++) {
+      const px = P[b + 3 * j], py = P[b + 3 * j + 1], pz = P[b + 3 * j + 2];
+      const X = px * r[0] + py * r[1] + pz * r[2], Y = px * u[0] + py * u[1] + pz * u[2];
+      sx[3 * k + j] = X; sy[3 * k + j] = Y;
+      d += px * f[0] + py * f[1] + pz * f[2];
+      if (X < x0) x0 = X; if (X > x1) x1 = X; if (Y < y0) y0 = Y; if (Y > y1) y1 = Y;
+    }
+    depth[k] = d;
+    const nrm = norm(cross([P[b + 3] - P[b], P[b + 4] - P[b + 1], P[b + 5] - P[b + 2]], [P[b + 6] - P[b], P[b + 7] - P[b + 1], P[b + 8] - P[b + 2]]));
+    shade[k] = 0.28 + 0.72 * Math.abs(nrm[0] * Lt[0] + nrm[1] * Lt[1] + nrm[2] * Lt[2]);
+  }
+  const pad = 0.08;
+  const sc = Math.min((w * (1 - 2 * pad)) / Math.max(x1 - x0, 1e-6), (h * (1 - 2 * pad)) / Math.max(y1 - y0, 1e-6));
+  const cx = w / 2 - sc * 0.5 * (x0 + x1), cy = h / 2 + sc * 0.5 * (y0 + y1);
+  const order = new Uint32Array(m);
+  for (let k = 0; k < m; k++) order[k] = k;
+  order.sort((a, b) => depth[a] - depth[b]);
+  ctx.lineWidth = 0.6;
+  ctx.lineJoin = 'round';
+  for (let i = 0; i < m; i++) {
+    const k = order[i];
+    const g = shade[k];
+    const col = `rgb(${Math.round(70 + 120 * g)},${Math.round(82 + 128 * g)},${Math.round(96 + 140 * g)})`;
+    ctx.fillStyle = col; ctx.strokeStyle = col;
+    ctx.beginPath();
+    ctx.moveTo(cx + sc * sx[3 * k], cy - sc * sy[3 * k]);
+    ctx.lineTo(cx + sc * sx[3 * k + 1], cy - sc * sy[3 * k + 1]);
+    ctx.lineTo(cx + sc * sx[3 * k + 2], cy - sc * sy[3 * k + 2]);
+    ctx.closePath();
+    ctx.fill(); ctx.stroke();
+  }
+  if (label) {
+    ctx.fillStyle = '#a1a1aa';
+    ctx.font = `${Math.max(11, Math.round(h / 45))}px Consolas, monospace`;
+    ctx.fillText(`${V.name} · 2D projection${stride > 1 ? ` (every ${stride}th triangle)` : ''}`, 14, h - 14);
+  }
+}
+
 function makeArrow(color, radius = 0.03) {
   const g = new THREE.Group();
   const mat = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.45, roughness: 0.35, metalness: 0.1 });
@@ -3475,6 +4435,16 @@ function percentileRange(arr, lo = 0.04, hi = 0.97) {
   return b - a < 0.05 ? [a - 0.1, b + 0.1] : [a, b];
 }
 
+const SCROLLBAR_CSS = `
+:root { color-scheme: dark; }
+html, body { background: #15181c; }
+html, body, .aeroflow-root, .aeroflow-root * { scrollbar-width: thin; scrollbar-color: #3a414a transparent; }
+html::-webkit-scrollbar, body::-webkit-scrollbar, .aeroflow-root ::-webkit-scrollbar { width: 8px; height: 8px; }
+html::-webkit-scrollbar-track, body::-webkit-scrollbar-track, .aeroflow-root ::-webkit-scrollbar-track { background: transparent; }
+html::-webkit-scrollbar-thumb, body::-webkit-scrollbar-thumb, .aeroflow-root ::-webkit-scrollbar-thumb { background: #3a414a; border-radius: 8px; border: 2px solid #15181c; }
+html::-webkit-scrollbar-thumb:hover, body::-webkit-scrollbar-thumb:hover, .aeroflow-root ::-webkit-scrollbar-thumb:hover { background: #4b525c; }
+.aeroflow-root ::-webkit-scrollbar-corner { background: transparent; }
+`;
 const STREAM_CSS = 'linear-gradient(to right, rgb(41,97,255), rgb(153,214,242) 50%, rgb(255,115,31))';
 const TURBO_CSS = `linear-gradient(to right, ${[0, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9, 1]
   .map((t) => { const c = turboColor(t); return `rgb(${Math.round(c[0] * 255)},${Math.round(c[1] * 255)},${Math.round(c[2] * 255)}) ${Math.round(t * 100)}%`; })
@@ -3492,12 +4462,57 @@ const FLIGHT_REGIME_PRESETS = [
 
 const tick = () => new Promise((r) => setTimeout(r, 16));
 
+// "Request a pilot / design review" button: set this to the address that should receive
+// requests (the button stays hidden while it is empty).
+const PILOT_CONTACT_EMAIL = '';
+
+const REF_CSV_TEMPLATE = [
+  'source,label,mach,airspeed_ms,alpha_deg,sideslip_deg,altitude_m,CL,CD,CM',
+  '# source: Wind tunnel | Flight test | Other CFD | Fluent RANS. Give mach OR airspeed_ms. CM about 25% MAC (optional). Delete this line.',
+  'Wind tunnel,run 1,,20,4,0,0,,,'
+].join('\n');
+
+const storageGet = (k) => { try { return window.localStorage.getItem(k); } catch (e) { return null; } };
+const storageSet = (k, v) => { try { window.localStorage.setItem(k, v); } catch (e) { /* storage unavailable */ } };
+
 // ============================================================================
 // 7. MAIN AEROFLOW MCP STUDIO COMPONENT
 // ============================================================================
+class AppErrorBoundary extends React.Component {
+  constructor(props) { super(props); this.state = { error: null }; }
+  static getDerivedStateFromError(error) { return { error }; }
+  componentDidCatch(error, info) { console.error('AeroFlow crashed:', error, info); }
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div className="min-h-screen bg-[#15181c] text-zinc-100 flex items-center justify-center p-6 font-sans">
+        <div className="max-w-lg w-full bg-[#1c2026] border border-[#3a414a] rounded-2xl p-6 space-y-3">
+          <div className="text-lg font-bold">AeroFlow <span className="text-sky-400">MCP</span> hit a problem</div>
+          <p className="text-sm text-zinc-300">Something in this browser stopped the app from rendering. This usually means 3D graphics (WebGL) are disabled or the GPU driver reset. Reloading normally fixes it; otherwise try a current Chrome, Edge or Firefox with hardware acceleration turned on.</p>
+          <pre className="text-[11px] font-mono text-rose-300 bg-[#16191d] border border-[#2c323a] rounded-lg p-2 whitespace-pre-wrap break-words">{String(this.state.error?.message || this.state.error)}</pre>
+          <div className="flex gap-2">
+            <button onClick={() => window.location.reload()} className="px-4 py-2 rounded-lg bg-sky-400 hover:bg-sky-300 text-zinc-950 font-bold text-sm cursor-pointer">Reload</button>
+            <button onClick={() => this.setState({ error: null })} className="px-4 py-2 rounded-lg bg-[#2b3139] hover:bg-[#353c45] border border-[#3a414a] text-zinc-200 text-sm cursor-pointer">Try again</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+}
+
 export default function App() {
+  return (
+    <AppErrorBoundary>
+      <AeroFlowStudio />
+    </AppErrorBoundary>
+  );
+}
+
+function AeroFlowStudio() {
   // ---- model & conditions --------------------------------------------------
   const [model, setModel] = useState(null);
+  const [webglError, setWebglError] = useState(null);
+  const [fallbackView, setFallbackView] = useState('iso');
   const [loading, setLoading] = useState(null);
   const [loadError, setLoadError] = useState(null);
   const [dragOver, setDragOver] = useState(false);
@@ -3545,6 +4560,26 @@ export default function App() {
   const [auditPdfBusy, setAuditPdfBusy] = useState(false);
   const auditTimers = useRef([]);
   const chatEndRef = useRef(null);
+
+  // ---- validation benchmark -------------------------------------------------
+  const [refCases, setRefCases] = useState([]);
+  const [valMsg, setValMsg] = useState(null);
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteText, setPasteText] = useState('');
+  const [manualOpen, setManualOpen] = useState(false);
+  const [manual, setManual] = useState({ source: 'Wind tunnel', label: '', mach: '', airspeed: '', aoa: '', alt: '', CL: '', CD: '', CM: '' });
+  const [valPdfBusy, setValPdfBusy] = useState(false);
+  const refFileRef = useRef(null);
+
+  // ---- payload & CG ---------------------------------------------------------
+  const [massCfg, setMassCfg] = useState({ emptyMassKg: '', emptyCgMm: '', control: 'auto', flapChordPct: '', flapSpanPct: '50', tailVolume: '0.45' });
+  const [payload, setPayload] = useState([]);
+  const [presetPick, setPresetPick] = useState(0);
+  const [placingId, setPlacingId] = useState(null);
+
+  // ---- pilot request --------------------------------------------------------
+  const [pilotOpen, setPilotOpen] = useState(false);
+  const [pilot, setPilot] = useState({ name: '', org: '', email: '', role: 'UAV / drone builder', message: '', includeModel: true });
   useEffect(() => () => auditTimers.current.forEach(clearTimeout), []);
   useEffect(() => { chatEndRef.current?.scrollIntoView({ block: 'end' }); }, [agentMessages, auditState.step]);
 
@@ -3615,6 +4650,108 @@ export default function App() {
   );
   const runCommand = useMemo(() => buildRunCommand(cadFileName), [cadFileName]);
 
+  // ---- validation (each reference case re-evaluated at its own conditions) ----
+  const validation = useMemo(() => {
+    if (!an || !refCases.length) return null;
+    return runValidation(an, { an, mach, aoa, sideslip, altitude, metersPerUnit, sRefOverride, cRefOverride, targetYPlus, prismLayers, meshDensity }, refCases,
+      { model: cadFileName, tool: 'AeroFlow MCP Studio', triangles: model?.triangles });
+  }, [an, refCases, metersPerUnit, sRefOverride, cRefOverride]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!model) { setRefCases([]); return; }
+    const saved = storageGet(`aeroflow.refs.${model.fileName}`);
+    let list = [];
+    try { list = saved ? JSON.parse(saved) : []; } catch (e) { list = []; }
+    setRefCases(Array.isArray(list) ? list : []);
+    setValMsg(null);
+  }, [model?.fileName]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (model) storageSet(`aeroflow.refs.${model.fileName}`, JSON.stringify(refCases)); }, [refCases]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const refFallback = () => ({ mach, aoa, beta: sideslip, alt: altitude, Sref: aero.Sref, cRef: aero.cRef });
+  const addRefCases = (cases, warnings, label) => {
+    if (cases.length) setRefCases((prev) => [...prev, ...cases]);
+    const assumed = cases.some((c) => c.assumed.length);
+    setValMsg({
+      kind: cases.length ? (warnings.length || assumed ? 'warn' : 'ok') : 'bad',
+      text: [cases.length ? `Imported ${cases.length} reference case${cases.length > 1 ? 's' : ''}${label ? ` from ${label}` : ''}.` : `Nothing imported${label ? ` from ${label}` : ''}.`,
+        assumed ? 'Some conditions were not in the data and were taken from the current sliders (marked *): check them.' : '', ...warnings].filter(Boolean).join(' ')
+    });
+  };
+  const importRefFiles = async (files) => {
+    for (const f of Array.from(files || [])) {
+      const text = await f.text();
+      const r = parseReferenceText(text, f.name, refFallback());
+      addRefCases(r.cases, r.warnings, f.name);
+    }
+  };
+  const importPasted = () => {
+    const r = parseReferenceText(pasteText, 'pasted result', refFallback());
+    addRefCases(r.cases, r.warnings, 'the pasted text');
+    if (r.cases.length) { setPasteText(''); setPasteOpen(false); }
+  };
+  const addManualCase = () => {
+    const n = (v) => (String(v).trim() === '' ? undefined : parseFloat(v));
+    const o = { source: manual.source, label: manual.label, mach: n(manual.mach), airspeed_ms: n(manual.airspeed), aoa: n(manual.aoa), altitude: n(manual.alt) ?? altitude, CL: n(manual.CL), CD: n(manual.CD), CM: n(manual.CM) };
+    const r = parseReferenceText(JSON.stringify([o]), 'manual entry', refFallback());
+    addRefCases(r.cases, r.warnings, '');
+    if (r.cases.length) setManual((m) => ({ ...m, label: '', aoa: '', CL: '', CD: '', CM: '' }));
+  };
+  const exportName = (ext) => `AeroFlow_Validation_${cadFileName.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_')}.${ext}`;
+  const exportValidation = async (kind) => {
+    if (!validation) return;
+    if (kind === 'json') downloadBlob(new Blob([JSON.stringify(validationToJSON(validation), null, 2)], { type: 'application/json' }), exportName('json'));
+    if (kind === 'csv') downloadBlob(new Blob([validationToCSV(validation)], { type: 'text/csv' }), exportName('csv'));
+    if (kind === 'pdf') {
+      setValPdfBusy(true);
+      try {
+        await tick();
+        downloadBlob(buildValidationPdf(validation, { fileName: cadFileName, generatedAt: new Date().toLocaleString(), tool: 'AeroFlow MCP Studio' }), exportName('pdf'));
+      } finally { setValPdfBusy(false); }
+    }
+  };
+
+  // ---- payload & CG ------------------------------------------------------------
+  const macMm = an ? an.ref.c * metersPerUnit * 1000 : 0;
+  const xLEmacMm = an ? (an.ref.xLEmac - an.bbox.min[0]) * metersPerUnit * 1000 : 0;
+  const lengthMm = an ? an.length * metersPerUnit * 1000 : 0;
+  const defaultCgMm = xLEmacMm + ((parseFloat(auditCg) || 15) / 100) * macMm;
+  const defaultMassKg = aero.hasModel ? Math.max(0.01, aero.liftN / 9.80665) : 1;
+  const controlType = massCfg.control === 'auto' ? (model?.orientInfo?.hasFin ? 'elevator' : 'elevon') : massCfg.control;
+  const massBalance = useMemo(() => {
+    if (!an || !aero.hasModel) return null;
+    const em = parseFloat(massCfg.emptyMassKg), ec = parseFloat(massCfg.emptyCgMm);
+    return computeMassBalance(an, aero, metersPerUnit, {
+      emptyMassKg: em > 0 ? em : defaultMassKg,
+      emptyCgMm: Number.isFinite(ec) ? ec : defaultCgMm,
+      items: payload.map((p) => ({ ...p, massKg: parseFloat(p.massKg) || 0, xMm: parseFloat(p.xMm), cdaCm2: parseFloat(p.cdaCm2) || 0 })),
+      control: controlType,
+      flapChordPct: parseFloat(massCfg.flapChordPct) || undefined,
+      flapSpanPct: parseFloat(massCfg.flapSpanPct) || 50,
+      tailVolume: parseFloat(massCfg.tailVolume) || 0.45
+    });
+  }, [an, aero, metersPerUnit, massCfg, payload, controlType, defaultMassKg, defaultCgMm]);
+
+  const addPayloadItem = (preset) => {
+    const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    setPayload((prev) => [...prev, { id, name: preset.name, massKg: String(preset.massKg), xMm: String(Math.round(preset.xMm ?? 0.15 * lengthMm)), cdaCm2: String(preset.cdaCm2), on: true, pos: null }]);
+    return id;
+  };
+  const updatePayload = (id, patch) => setPayload((prev) => prev.map((p) => (p.id === id ? { ...p, ...patch } : p)));
+  const useCgInAudit = () => {
+    if (!massBalance) return;
+    setMassCfg((c) => ({ ...c, emptyCgMm: c.emptyCgMm === '' ? defaultCgMm.toFixed(0) : c.emptyCgMm, emptyMassKg: c.emptyMassKg === '' ? defaultMassKg.toFixed(2) : c.emptyMassKg }));
+    setAuditCg(massBalance.cgPct.toFixed(1));
+    setRightTab('mcp');
+    setTimeout(() => runAuditRef.current?.(massBalance.cgPct), 50);
+  };
+  const runAuditRef = useRef(null);
+  useEffect(() => {
+    if (!placingId) return undefined;
+    const onKey = (e) => { if (e.key === 'Escape') setPlacingId(null); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [placingId]);
+
   // Debounced JSON-RPC log (one entry per settled change, not per slider tick)
   useEffect(() => {
     const id = setTimeout(() => {
@@ -3638,19 +4775,68 @@ export default function App() {
   const mountRef = useRef(null);
   const T = useRef({});
   const liveRef = useRef({});
-  const labelRefs = { lift: useRef(null), drag: useRef(null), res: useRef(null), wind: useRef(null) };
+  const labelRefs = { lift: useRef(null), drag: useRef(null), res: useRef(null), wind: useRef(null), cg: useRef(null), np: useRef(null) };
 
   liveRef.current = { aero, showForces, aoa, sideslip, an, mach, metersPerUnit, animateFlow };
+
+  // ---- 2D fallback view when WebGL is unavailable --------------------------------
+  const fallbackCanvasRef = useRef(null);
+  useEffect(() => {
+    if (!webglError) return undefined;
+    const cv = fallbackCanvasRef.current;
+    if (!cv) return undefined;
+    const draw = () => {
+      const w = Math.max(cv.clientWidth, 1), h = Math.max(cv.clientHeight, 1);
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+      const ctx = cv.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      // keep the projection clear of the toolbar (top) and the HUD (bottom)
+      ctx.fillStyle = '#1b1e23'; ctx.fillRect(0, 0, w, h);
+      if (!model) return;
+      const top = 150, bottom = 150;
+      ctx.save();
+      ctx.translate(0, top);
+      renderModelProjection(ctx, w, Math.max(h - top - bottom, 80), model, fallbackView, { label: false });
+      ctx.restore();
+    };
+    draw();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(draw) : null;
+    if (ro) ro.observe(cv);
+    return () => { if (ro) ro.disconnect(); };
+  }, [webglError, model, fallbackView]);
 
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return undefined;
     const t = T.current;
 
+    // WebGL check first: without it the app keeps working with a 2D fallback view
+    const glOk = (() => {
+      try {
+        const c = document.createElement('canvas');
+        return !!(window.WebGLRenderingContext && (c.getContext('webgl2') || c.getContext('webgl') || c.getContext('experimental-webgl')));
+      } catch (e) { return false; }
+    })();
+    if (!glOk) {
+      setWebglError('WebGL is turned off or not supported in this browser.');
+      return undefined;
+    }
+    let renderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+    } catch (err) {
+      setWebglError(`The 3D renderer could not start (${err?.message || err}).`);
+      return undefined;
+    }
+    const onContextLost = (e) => { e.preventDefault(); setWebglError('The 3D graphics context was lost (GPU reset or too many 3D tabs open).'); };
+    const onContextRestored = () => setWebglError(null);
+    renderer.domElement.addEventListener('webglcontextlost', onContextLost);
+    renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
+
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x1b1e23);
     const camera = new THREE.PerspectiveCamera(38, 1, 0.02, 400);
-    const renderer = new THREE.WebGLRenderer({ antialias: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
@@ -3726,7 +4912,15 @@ export default function App() {
 
     // Freestream indicator
     const windArrow = makeArrow(0x94a3b8, 0.02);
+    windArrow.visible = false; // unit-sized until a model sets it; hidden so nothing sits behind the drop zone
     scene.add(windArrow);
+
+    // Payload / CG / NP markers (body frame, drawn through the skin)
+    const massGroup = new THREE.Group();
+    massGroup.visible = false;
+    massGroup.renderOrder = 10;
+    bodyGroup.add(massGroup);
+    t.massGroup = massGroup;
 
     Object.assign(t, { scene, camera, renderer, grid, bodyGroup, streamLines, vortexLines, liftGroup, ribbon, ribbonTop, ellipse, ribs, dragGroup, dragArrows, downArrows, forceGroup, liftArrow, dragArrow, resArrow, hub, windArrow });
 
@@ -3750,8 +4944,11 @@ export default function App() {
 
     const dom = renderer.domElement;
     let drag = null;
+    const raycaster = new THREE.Raycaster();
+    let downAt = null;
     const onDown = (e) => {
       dom.setPointerCapture?.(e.pointerId);
+      downAt = { x: e.clientX, y: e.clientY };
       drag = { x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey || e.button === 1 };
     };
     const onMove = (e) => {
@@ -3769,7 +4966,18 @@ export default function App() {
       }
       applyCamera();
     };
-    const onUp = (e) => { drag = null; dom.releasePointerCapture?.(e.pointerId); };
+    const onUp = (e) => {
+      drag = null;
+      dom.releasePointerCapture?.(e.pointerId);
+      // click (no drag) while placing a payload item: raycast onto the aircraft surface
+      if (e.type === 'pointerup' && t.onPick && t.aircraft && downAt && Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) < 5) {
+        const rect = dom.getBoundingClientRect();
+        raycaster.setFromCamera(new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1), camera);
+        const hit = raycaster.intersectObject(t.aircraft, false)[0];
+        if (hit) t.onPick(t.bodyGroup.worldToLocal(hit.point.clone()));
+      }
+      downAt = null;
+    };
     const onWheel = (e) => {
       e.preventDefault();
       orbit.radius = Math.max(0.6, Math.min(80, orbit.radius * Math.exp(e.deltaY * 0.0012)));
@@ -3822,6 +5030,9 @@ export default function App() {
       placeLabel(labelRefs.drag, t.dragTip || tmp.set(0, 0, 0), fv && t.dragTip);
       placeLabel(labelRefs.res, t.resTip || tmp.set(0, 0, 0), fv && t.resTip);
       placeLabel(labelRefs.wind, t.windTip || tmp.set(0, 0, 0), !!t.windTip && !!L.an);
+      const mv = massGroup.visible && L.an;
+      placeLabel(labelRefs.cg, t.cgTip ? bodyGroup.localToWorld(tmp.copy(t.cgTip)) : tmp.set(0, 0, 0), mv && !!t.cgTip);
+      placeLabel(labelRefs.np, t.npTip ? bodyGroup.localToWorld(tmp.copy(t.npTip)) : tmp.set(0, 0, 0), mv && !!t.npTip);
     };
     loop();
 
@@ -3835,6 +5046,8 @@ export default function App() {
       dom.removeEventListener('pointercancel', onUp);
       dom.removeEventListener('wheel', onWheel);
       dom.removeEventListener('contextmenu', onCtx);
+      dom.removeEventListener('webglcontextlost', onContextLost);
+      dom.removeEventListener('webglcontextrestored', onContextRestored);
       disposeObject(scene);
       if (t.loadTex) t.loadTex.dispose();
       renderer.dispose();
@@ -3845,6 +5058,7 @@ export default function App() {
 
   const fitCamera = useCallback((preset = 'iso') => {
     const t = T.current;
+    setFallbackView(preset);
     if (!t.orbit) return;
     const bb = an?.bbox;
     const r = bb ? 0.5 * Math.hypot(bb.size[0], bb.size[1], bb.size[2]) : DISPLAY_SIZE * 0.6;
@@ -3869,6 +5083,8 @@ export default function App() {
       t.aircraft = null;
     }
     if (t.loadTex) { t.loadTex.dispose(); t.loadTex = null; }
+    t.windArrow.visible = false;
+    t.windTip = null;
     if (!model) return;
     const geom = new THREE.BufferGeometry();
     geom.setAttribute('position', new THREE.BufferAttribute(model.positions, 3));
@@ -3906,6 +5122,7 @@ export default function App() {
     const wl = 0.35 * DISPLAY_SIZE;
     const wOrigin = new THREE.Vector3(bb.min[0] - 0.35 * DISPLAY_SIZE - wl, bb.max[1] + 0.25 * DISPLAY_SIZE, 0);
     setArrow(t.windArrow, wOrigin, new THREE.Vector3(1, 0, 0), wl);
+    t.windArrow.visible = true;
     t.windTip = wOrigin.clone().add(new THREE.Vector3(wl * 0.5, 0, 0));
     fitCamera('iso');
   }, [model]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -4021,6 +5238,60 @@ export default function App() {
     }
   }, [aero, an, aoa, sideslip, mach, viewMode, showOil, showGrid, showForces, showLift, showDrag]);
 
+  // ---- payload, CG and neutral-point markers (Payload tab) ---------------------------
+  useEffect(() => {
+    const t = T.current;
+    const g = t.massGroup;
+    if (!g) return;
+    while (g.children.length) { const o = g.children.pop(); disposeObject(o); }
+    t.cgTip = null; t.npTip = null;
+    if (!an || !massBalance || rightTab !== 'payload') { g.visible = false; return; }
+    g.visible = true;
+    const mpu = metersPerUnit;
+    const xOf = (mm) => an.bbox.min[0] + mm / 1000 / mpu;
+    const yMid = 0.5 * (an.bbox.min[1] + an.bbox.max[1]);
+    const zMid = an.ref.zMid;
+    const xray = (color, opacity = 0.95) => new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthTest: false, depthWrite: false });
+    const r0 = 0.018 * DISPLAY_SIZE;
+    payload.forEach((p) => {
+      const m = parseFloat(p.massKg) || 0, x = parseFloat(p.xMm);
+      if (!p.on || !(m > 0) || !Number.isFinite(x)) return;
+      const sz = r0 * Math.max(0.6, Math.min(2.2, Math.cbrt(m / 0.25)));
+      const box = new THREE.Mesh(new THREE.BoxGeometry(sz * 1.6, sz, sz * 1.6), xray(p.id === placingId ? 0xfbbf24 : 0x7dd3fc));
+      box.position.set(xOf(x), p.pos ? p.pos[1] : yMid, p.pos ? p.pos[2] : zMid);
+      box.renderOrder = 11;
+      g.add(box);
+    });
+    const yTop = an.bbox.max[1] + 0.12 * DISPLAY_SIZE, yBot = an.bbox.min[1] - 0.04 * DISPLAY_SIZE;
+    const vline = (x, color) => {
+      const geo = new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array([x, yBot, zMid, x, yTop, zMid]), 3));
+      const l = new THREE.Line(geo, new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.9, depthTest: false }));
+      l.renderOrder = 11;
+      g.add(l);
+    };
+    const xCg = xOf(massBalance.xcgMm), xNp = xOf(massBalance.xNpMm);
+    const cg = new THREE.Mesh(new THREE.SphereGeometry(r0 * 1.1, 24, 16), xray(0xffffff, 1));
+    cg.position.set(xCg, yMid, zMid);
+    cg.renderOrder = 12;
+    const np = new THREE.Mesh(new THREE.TorusGeometry(r0 * 1.3, r0 * 0.28, 10, 32), xray(0x38bdf8, 1));
+    np.position.set(xNp, yMid, zMid);
+    np.renderOrder = 12;
+    g.add(cg, np);
+    vline(xCg, 0xffffff);
+    vline(xNp, 0x38bdf8);
+    t.cgTip = new THREE.Vector3(xCg, yTop, zMid);
+    t.npTip = new THREE.Vector3(xNp, yTop + 0.06 * DISPLAY_SIZE, zMid);
+  }, [an, massBalance, rightTab, payload, placingId, metersPerUnit]);
+
+  useEffect(() => {
+    const t = T.current;
+    t.onPick = placingId && an ? (p) => {
+      updatePayload(placingId, { xMm: String(Math.round((p.x - an.bbox.min[0]) * metersPerUnit * 1000)), pos: [p.x, p.y, p.z] });
+      setPlacingId(null);
+    } : null;
+    if (mountRef.current) mountRef.current.style.cursor = placingId ? 'crosshair' : '';
+  }, [placingId, an, metersPerUnit]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // ---- streamlines & tip vortices (debounced; traced through the 3D field) ------------
   const flowKey = an && aero.hasModel ? `${aoa}|${sideslip}|${(aero.loadScale || 1).toFixed(3)}` : '';
   useEffect(() => {
@@ -4068,12 +5339,23 @@ export default function App() {
   };
 
   const handleFile = async (file) => {
-    if (!file) return;
+    if (!file) return null;
     setLoadError(null);
     try {
       setLoading({ stage: `Reading ${file.name} (${(file.size / 1e6).toFixed(1)} MB)…` });
       await tick();
       const buffer = await file.arrayBuffer();
+      return await loadModelBuffer(file.name, buffer, file.size, {});
+    } catch (err) {
+      console.error(err);
+      setLoadError(err.message || String(err));
+      setLoading(null);
+      return null;
+    }
+  };
+
+  const loadModelBuffer = async (fileName, buffer, sizeBytes, extraMeta) => {
+    const file = { name: fileName, size: sizeBytes };
       setLoading({ stage: 'Parsing triangles…' });
       await tick();
       const parsed = parseModelFile(file.name, buffer);
@@ -4087,22 +5369,71 @@ export default function App() {
       const body = toBodyFrame(pos, ori.R, ori.center, DISPLAY_SIZE / rawMaxDim);
       const meta = {
         fileName: file.name, format: parsed.format, triangles: pos.length / 9, fileMB: file.size / 1e6,
-        rawMaxDim, guessedUnits: guessUnits(rawMaxDim), R: ori.R, orientInfo: ori.info
+        rawMaxDim, guessedUnits: guessUnits(rawMaxDim), R: ori.R, orientInfo: ori.info, ...extraMeta
       };
       const analysis = await processBody(body, meta);
       setUnits('auto');
       setSRefInput('');
       setCRefInput('');
-      setAgentMessages((prev) => [...prev, {
+      setPayload([]);
+      setPlacingId(null);
+      setMassCfg((c) => ({ ...c, emptyMassKg: '', emptyCgMm: '' }));
+      if (!extraMeta.sampleId) setAgentMessages((prev) => [...prev, {
         role: 'assistant',
         text: `Loaded "${file.name}" — ${meta.format}, ${(pos.length / 9).toLocaleString()} triangles, all rendered at full resolution. Auto-oriented (span = CAD ${ori.info.spanAxis}, up = CAD ${ori.info.upAxis}${ori.info.hasFin ? ', tail found from the fin' : ''}); use the Align buttons if the nose points the wrong way. Built a ${analysis.grid.nx}×${analysis.grid.ny}×${analysis.grid.nz} distance field and a ${analysis.nPanels}-panel vortex lattice in ${analysis.ms} ms.`,
         time: new Date().toLocaleTimeString()
+      }]);
+      return { analysis, meta };
+  };
+
+  // Built-in sample airframes (procedurally lofted; downloadable as STL for a Fluent run)
+  const loadSample = async (id) => {
+    const info = SAMPLE_AIRFRAMES.find((s) => s.id === id);
+    if (!info) return;
+    setLoadError(null);
+    try {
+      setLoading({ stage: `Lofting ${info.label}…` });
+      await tick();
+      const buf = trianglesToBinarySTL(buildSampleAirframe(id));
+      const res = await loadModelBuffer(info.fileName, buf, buf.byteLength, { sampleId: id, sampleBuffer: buf });
+      if (!res) return;
+      const { analysis, meta } = res;
+      // UAV cruise condition and a representative mass / CG / payload for the demo
+      setMach(0.06); setAltitude(500); setAoa(4); setSideslip(0); setMeshDensity('medium');
+      const mpu = (meta.rawMaxDim * UNIT_SCALE[meta.guessedUnits]) / DISPLAY_SIZE;
+      const mac = analysis.ref.c * mpu * 1000, xle = (analysis.ref.xLEmac - analysis.bbox.min[0]) * mpu * 1000;
+      const conv = id === 'conventional';
+      setMassCfg((c) => ({ ...c, control: 'auto', emptyMassKg: conv ? '3.2' : '1.6', emptyCgMm: (xle + (conv ? 0.42 : 0.17) * mac).toFixed(0), flapChordPct: '', flapSpanPct: conv ? '50' : '45' }));
+      const pid = `${Date.now().toString(36)}s`;
+      setPayload([conv
+        ? { id: pid, name: 'EO gimbal camera', massKg: '0.30', xMm: '150', cdaCm2: '25', on: true, pos: null }
+        : { id: pid, name: 'Thermal camera', massKg: '0.18', xMm: '110', cdaCm2: '15', on: true, pos: null }]);
+      setAuditCg(conv ? '29' : '15');
+      setAgentMessages((prev) => [...prev, {
+        role: 'assistant', time: new Date().toLocaleTimeString(),
+        text: `Loaded the built-in sample "${info.label}" (${meta.triangles.toLocaleString()} triangles, ${(analysis.ref.b * mpu).toFixed(2)} m span) at a UAV cruise condition: Mach 0.06 (≈ 20 m/s), 500 m, α 4°. It has a ${conv ? '3.2 kg airframe with a 0.30 kg gimbal camera in the nose' : '1.6 kg airframe with a 0.18 kg thermal camera'}: see the Payload tab. Download its STL from the model card to run it in Fluent.`
       }]);
     } catch (err) {
       console.error(err);
       setLoadError(err.message || String(err));
       setLoading(null);
     }
+  };
+  // Open with a solved sample so first-time visitors see results without an STL.
+  // ?sample=flyingwing picks the other sample; ?sample=none starts empty.
+  const autoLoadedRef = useRef(false);
+  useEffect(() => {
+    if (autoLoadedRef.current) return;
+    autoLoadedRef.current = true;
+    let pick = 'conventional';
+    try { pick = new URLSearchParams(window.location.search).get('sample') || 'conventional'; } catch (e) { /* no URL */ }
+    if (pick === 'none') return;
+    loadSample(SAMPLE_AIRFRAMES.some((sa) => sa.id === pick) ? pick : 'conventional');
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const downloadSampleStl = () => {
+    if (!model?.sampleBuffer) return;
+    downloadBlob(new Blob([model.sampleBuffer], { type: 'model/stl' }), model.fileName);
   };
 
   const reorient = async (axis, turns) => {
@@ -4150,9 +5481,9 @@ export default function App() {
     { id: 'stability', label: 'Longitudinal static stability check', tool: 'aeroflow_audit.static_margin' }
   ];
 
-  const runAudit = () => {
+  const runAudit = (cgOverride) => {
     if (!an || auditState.running) return;
-    const cg = Math.max(-20, Math.min(80, parseFloat(auditCg) || 15));
+    const cg = Math.max(-20, Math.min(80, typeof cgOverride === 'number' && Number.isFinite(cgOverride) ? +cgOverride.toFixed(1) : parseFloat(auditCg) || 15));
     const original = { aoa, mach, sideslip };
     const audit = runEnvelopeAudit(an, { an, mach, aoa, sideslip: 0, altitude, metersPerUnit, sRefOverride, cRefOverride, targetYPlus, prismLayers, meshDensity }, cg);
     const id = Date.now();
@@ -4188,14 +5519,24 @@ export default function App() {
     }, 600 * AUDIT_STEPS.length + 350));
   };
 
+  runAuditRef.current = runAudit;
+
   const downloadAuditPdf = async (audit, fileName) => {
     setAuditPdfBusy(true);
     try {
       let snapshotImg = null;
       const t = T.current;
-      if (t.renderer) {
-        t.renderer.render(t.scene, t.camera);
-        const url = t.renderer.domElement.toDataURL('image/jpeg', 0.9);
+      if (t.renderer || model) {
+        let url;
+        if (t.renderer) {
+          t.renderer.render(t.scene, t.camera);
+          url = t.renderer.domElement.toDataURL('image/jpeg', 0.9);
+        } else {
+          const c = document.createElement('canvas');
+          c.width = 1100; c.height = 620;
+          renderModelProjection(c.getContext('2d'), c.width, c.height, model, 'iso');
+          url = c.toDataURL('image/jpeg', 0.9);
+        }
         snapshotImg = await new Promise((res) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => res(null); im.src = url; });
       }
       const blob = buildAuditPdf(audit, { fileName, generatedAt: new Date().toLocaleString(), snapshotImg });
@@ -4218,6 +5559,21 @@ export default function App() {
     if (/\b(audit|certif\w*|envelope|scorecard)\b/.test(lower)) {
       if (an) { runAudit(); return; }
       setAgentMessages((prev) => [...prev, { role: 'user', text: promptText, time: new Date().toLocaleTimeString() }, { role: 'assistant', text: 'Upload a model first: the audit runs on your geometry.', time: new Date().toLocaleTimeString() }]);
+      return;
+    }
+    const say = (text) => setAgentMessages((prev) => [...prev, { role: 'user', text: promptText, time: new Date().toLocaleTimeString() }, { role: 'assistant', text, time: new Date().toLocaleTimeString() }]);
+    if (/\b(validat\w*|benchmark\w*|verif\w*|compare)\b/.test(lower) && !/\b(mach|aoa|alpha)\b/.test(lower)) {
+      setRightTab('validate');
+      say(refCases.length
+        ? `Opened the Validate tab: ${refCases.length} reference case${refCases.length > 1 ? 's' : ''} loaded. Export the comparison as a PDF, CSV or JSON there.`
+        : 'Opened the Validate tab. Import the _AeroFlow_Results.json that the Fluent script writes next to your STL, paste the printed result, or add wind-tunnel / flight-test points.');
+      return;
+    }
+    if (/\b(payload|cg|c\.g\.|cent(er|re) of gravity|ballast|camera|turret|gimbal|static margin)\b/.test(lower)) {
+      setRightTab('payload');
+      say(massBalance
+        ? `Opened the Payload tab: ${massBalance.M.toFixed(2)} kg, CG ${massBalance.cgPct.toFixed(1)}% MAC, static margin ${massBalance.SM.toFixed(1)}% MAC. Add an item and click the airframe to place it.`
+        : 'Opened the Payload tab. Upload a model (or load a sample) first.');
       return;
     }
     setAgentMessages((prev) => [...prev, { role: 'user', text: promptText, time: new Date().toLocaleTimeString() }]);
@@ -4246,7 +5602,7 @@ export default function App() {
     const understood = mm || am || bm || km || fm || mtr || /supersonic|transonic|stall|spalart|epsilon|sst|omega/.test(lower);
     if (!understood) {
       setAgentMessages((prev) => [...prev, { role: 'assistant', time: new Date().toLocaleTimeString(),
-        text: 'I can (1) set a flight condition, e.g. "Mach 0.3 at 2 km, AoA 6, sideslip 3", and give the quick estimate; (2) run the Envelope Audit: type "audit" or press the green Run Full Envelope Audit button above (also in the top bar); (3) prepare a real Fluent run: open the Run CFD tab, copy the script and run the command shown there on your machine.' }]);
+        text: 'I can (1) set a flight condition, e.g. "Mach 0.3 at 2 km, AoA 6, sideslip 3", and give the quick estimate; (2) run the Envelope Audit: type "audit" or press the green Run Full Envelope Audit button above (also in the top bar); (3) prepare a real Fluent run: open the Run CFD tab, copy the script and run the command shown there on your machine; (4) "payload": place cameras or batteries and see CG, static margin and trim; (5) "validate": compare this estimate with your Fluent, wind-tunnel or flight-test results.' }]);
       return;
     }
     let reply;
@@ -4287,20 +5643,35 @@ export default function App() {
   // ==========================================================================
   const openAndGenerateReportPreview = () => {
     const t = T.current;
-    if (!t.renderer || !model) return;
-    const saved = { ...t.orbit, target: t.orbit.target.clone() };
-    const shot = (preset) => {
-      fitCamera(preset);
-      t.renderer.render(t.scene, t.camera);
-      return t.renderer.domElement.toDataURL('image/jpeg', 0.92);
-    };
+    if (!model) return;
+    let shot;
+    let saved = null;
+    if (t.renderer) {
+      saved = { ...t.orbit, target: t.orbit.target.clone() };
+      shot = (preset) => {
+        fitCamera(preset);
+        t.renderer.render(t.scene, t.camera);
+        return t.renderer.domElement.toDataURL('image/jpeg', 0.92);
+      };
+    } else {
+      // no WebGL: 2D projections of the same model
+      shot = (preset) => {
+        const c = document.createElement('canvas');
+        c.width = 1100; c.height = 620;
+        renderModelProjection(c.getContext('2d'), c.width, c.height, model, preset);
+        return c.toDataURL('image/jpeg', 0.92);
+      };
+    }
     const isoSnap = shot('iso');
     const sideSnap = shot('side');
     const topSnap = shot('top');
     const meshSnap = shot('front');
-    Object.assign(t.orbit, saved);
-    t.orbit.target.copy(saved.target);
-    t.applyCamera();
+    if (saved) {
+      Object.assign(t.orbit, saved);
+      t.orbit.target.copy(saved.target);
+      t.applyCamera();
+      setFallbackView('iso');
+    }
     setReportSnapshots({
       isoSnap, sideSnap, topSnap, meshSnap,
       resChartUrl: renderResidualChartToDataURL(residualHistory),
@@ -4369,16 +5740,17 @@ export default function App() {
         ['Velocity', `${aero.velocity.toFixed(2)} m/s (a = ${aero.speedOfSound.toFixed(1)})`, 'S_ref / c_ref', `${aero.Sref.toFixed(4)} m2 | ${aero.cRef.toFixed(4)} m`],
         ['Pressure / Temp', `${(aero.pressure / 1000).toFixed(2)} kPa | ${aero.temperature.toFixed(2)} K`, 'Wetted area', `${(an.wetArea * metersPerUnit ** 2).toFixed(3)} m2`],
         ['Density / Visc.', `${aero.density.toFixed(4)} | ${aero.mu.toExponential(3)}`, 'Sweep c/4 / t/c', `${an.ref.sweepDeg.toFixed(1)} deg | ${(an.ref.tc * 100).toFixed(1)}%`],
-        ['Reynolds (c_ref)', aero.reynolds.toExponential(3), 'Span efficiency e', aero.oswald.toFixed(3)]
+        ['Reynolds (c_ref)', aero.reynolds.toExponential(3), 'Span efficiency e', aero.oswald.toFixed(3)],
+        ['Estimate method', aero.fidelity.tag, 'Fidelity', aero.fidelity.rough ? 'ROUGH ESTIMATE (verify in Fluent)' : 'within design range']
       ];
       rows.forEach((r, idx) => {
-        const ry = 1126 + idx * 52;
-        c1.fillStyle = idx % 2 === 0 ? '#0f172a' : '#0b1120'; c1.fillRect(48, ry, 1128, 48);
-        c1.strokeStyle = '#1e293b'; c1.strokeRect(48, ry, 1128, 48);
-        c1.fillStyle = '#94a3b8'; c1.font = '14px Consolas, monospace'; c1.fillText(r[0], 64, ry + 30);
-        c1.fillStyle = '#f8fafc'; c1.font = 'bold 14px Consolas, monospace'; c1.fillText(r[1], 260, ry + 30);
-        c1.fillStyle = '#94a3b8'; c1.font = '14px Consolas, monospace'; c1.fillText(r[2], 640, ry + 30);
-        c1.fillStyle = '#38bdf8'; c1.font = 'bold 14px Consolas, monospace'; c1.fillText(r[3], 860, ry + 30);
+        const ry = 1124 + idx * 50;
+        c1.fillStyle = idx % 2 === 0 ? '#0f172a' : '#0b1120'; c1.fillRect(48, ry, 1128, 46);
+        c1.strokeStyle = '#1e293b'; c1.strokeRect(48, ry, 1128, 46);
+        c1.fillStyle = '#94a3b8'; c1.font = '14px Consolas, monospace'; c1.fillText(r[0], 64, ry + 29);
+        c1.fillStyle = '#f8fafc'; c1.font = 'bold 14px Consolas, monospace'; c1.fillText(r[1], 260, ry + 29);
+        c1.fillStyle = '#94a3b8'; c1.font = '14px Consolas, monospace'; c1.fillText(r[2], 640, ry + 29);
+        c1.fillStyle = String(r[3]).startsWith('ROUGH') ? '#f59e0b' : '#38bdf8'; c1.font = 'bold 14px Consolas, monospace'; c1.fillText(r[3], 860, ry + 29);
       });
       c1.fillStyle = '#64748b'; c1.font = '13px Consolas, monospace';
       c1.fillText('Page 1 of 2 — values are a vortex-lattice + empirical-drag estimate; run the generated PyFluent script for CFD.', 48, 1545);
@@ -4459,7 +5831,8 @@ export default function App() {
   ] : [];
 
   return (
-    <div className="min-h-screen bg-[#15181c] text-zinc-100 flex flex-col font-sans selection:bg-sky-500/30">
+    <div className="aeroflow-root min-h-screen bg-[#15181c] text-zinc-100 flex flex-col font-sans selection:bg-sky-500/30">
+      <style>{SCROLLBAR_CSS}</style>
       {/* HEADER */}
       <header className="border-b border-[#2c323a] bg-[#1a1d22] backdrop-blur-md px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 z-20">
         <div className="flex items-center gap-3">
@@ -4471,7 +5844,7 @@ export default function App() {
               <h1 className="text-base font-bold tracking-tight text-white">AeroFlow <span className="text-sky-400">MCP</span></h1>
               <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30">PyFluent · FastMCP</span>
             </div>
-            <p className="text-xs text-zinc-400">Upload-driven external aerodynamics: live VLM estimate + automated Ansys Fluent setup <span className="ml-1 font-mono text-[10px] text-zinc-500">build 2026-11-17 · gray theme</span></p>
+            <p className="text-xs text-zinc-400">Upload-driven external aerodynamics: live VLM estimate + automated Ansys Fluent setup <span className="ml-1 font-mono text-[10px] text-zinc-500">build 2026-12-15 · demo-ready</span></p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
@@ -4488,6 +5861,11 @@ export default function App() {
           <button onClick={() => { setRightTab('mcp'); runAudit(); }} disabled={!an || auditState.running} title={an ? 'Run the 5-check envelope audit' : 'Upload a model first'} className="flex items-center gap-2 px-3.5 py-2 rounded-lg font-semibold text-xs bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/50 disabled:opacity-40 cursor-pointer">
             <Gauge className="w-3.5 h-3.5" /> {auditState.running ? `Auditing ${Math.min(auditState.step + 1, 5)}/5…` : 'Envelope Audit'}
           </button>
+          {PILOT_CONTACT_EMAIL && (
+            <button onClick={() => setPilotOpen(true)} className="flex items-center gap-2 px-3.5 py-2 rounded-lg font-semibold text-xs bg-[#2b3139]/90 hover:bg-[#353c45] text-zinc-200 border border-[#3a414a] cursor-pointer">
+              <Mail className="w-3.5 h-3.5 text-sky-400" /> Request a Pilot
+            </button>
+          )}
           <button onClick={openAndGenerateReportPreview} disabled={!an} className="flex items-center gap-2 px-3.5 py-2 rounded-lg font-semibold text-xs bg-[#2b3139]/90 hover:bg-[#353c45] text-sky-300 border border-sky-500/40 disabled:opacity-40 cursor-pointer">
             <FileText className="w-3.5 h-3.5 text-sky-400" /> Export PDF Report
           </button>
@@ -4527,6 +5905,19 @@ export default function App() {
                 <div className="text-[10px] font-mono text-zinc-400 mt-1">STL (binary/ASCII) · OBJ · PLY — any size</div>
               </div>
             )}
+            {!model && (
+              <div className="mt-2.5">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-1.5">No file handy? Try a sample airframe</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {SAMPLE_AIRFRAMES.map((sa) => (
+                    <button key={sa.id} onClick={() => loadSample(sa.id)} disabled={!!loading} className="text-left p-2 rounded-lg bg-[#23282f]/80 hover:bg-[#2b3139] border border-[#2c323a] hover:border-sky-500/40 cursor-pointer disabled:opacity-50">
+                      <div className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5"><Plane className="w-3.5 h-3.5 text-sky-400" /> {sa.label}</div>
+                      <div className="text-[10px] font-mono text-sky-400/90">{sa.badge}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {loadError && (
               <div className="mt-2 p-2 rounded-lg bg-rose-500/10 border border-rose-500/40 text-[11px] text-rose-200 flex gap-2">
@@ -4542,6 +5933,12 @@ export default function App() {
                     <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 shrink-0">FULL RES</span>
                   </div>
                   <div className="text-[10px] font-mono text-zinc-300 mt-1">{model.format} · {model.triangles.toLocaleString()} tris · {model.fileMB.toFixed(1)} MB</div>
+                  {model.sampleBuffer && (
+                    <div className="mt-1.5 flex items-center justify-between gap-2">
+                      <span className="text-[10px] text-zinc-400">Built-in sample (mm). Run it in Fluent too:</span>
+                      <button onClick={downloadSampleStl} className="shrink-0 text-[10px] font-mono text-sky-300 hover:text-sky-200 flex items-center gap-1 bg-sky-500/10 px-1.5 py-0.5 rounded border border-sky-500/30 cursor-pointer"><Download className="w-3 h-3" /> STL</button>
+                    </div>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-2 gap-2">
@@ -4594,6 +5991,7 @@ export default function App() {
                 <button key={p.id} onClick={() => applyRegimePreset(p)} className="text-left p-2 rounded-lg bg-[#23282f]/80 hover:bg-[#2b3139]/90 border border-[#2c323a] hover:border-sky-500/40 transition-all cursor-pointer group">
                   <div className="text-xs font-semibold text-zinc-200 group-hover:text-sky-300">{p.label}</div>
                   <div className="text-[10px] font-mono text-sky-400/90">{p.badge}</div>
+                  {methodFidelity(p.mach).rough && <div className="mt-1 inline-block text-[9px] font-mono px-1.5 py-px rounded bg-amber-500/10 border border-amber-500/40 text-amber-300">rough estimate</div>}
                 </button>
               ))}
             </div>
@@ -4608,9 +6006,12 @@ export default function App() {
             <div>
               <div className="flex justify-between text-xs mb-1">
                 <span className="text-zinc-300">Mach (M∞)</span>
-                <span className="font-mono font-bold text-sky-400">M {mach.toFixed(2)} <span className="text-[10px] text-zinc-400">({aero.regimeLabel.split(' ')[0]})</span></span>
+                <span className="font-mono font-bold text-sky-400">M {mach.toFixed(2)} <span className={`text-[10px] ${aero.fidelity.rough ? 'text-amber-300' : 'text-zinc-400'}`}>({aero.fidelity.short})</span></span>
               </div>
               <input type="range" min="0.05" max="2.5" step="0.01" value={mach} onChange={(e) => setMach(parseFloat(e.target.value))} className="w-full accent-sky-400 h-1.5 bg-[#2b3139] rounded-lg cursor-pointer" />
+              <div className={`mt-1.5 text-[10px] leading-snug rounded px-2 py-1 border ${aero.fidelity.rough ? 'bg-amber-500/10 border-amber-500/40 text-amber-200' : 'bg-[#16191d]/60 border-[#2c323a] text-zinc-400'}`}>
+                <span className="font-semibold">{aero.fidelity.tag}.</span> {aero.fidelity.text}
+              </div>
             </div>
             <div>
               <div className="flex justify-between text-xs mb-1">
@@ -4698,6 +6099,12 @@ export default function App() {
             onDrop={onDrop}
           >
             <div ref={mountRef} className="absolute inset-0 cursor-grab active:cursor-grabbing" />
+            {webglError && (
+              <div className="absolute inset-0 bg-[#1b1e23]">
+                <canvas ref={fallbackCanvasRef} className="absolute inset-0 w-full h-full" />
+              </div>
+            )}
+
 
             {/* force labels */}
             <div ref={labelRefs.lift} className="absolute left-0 top-0 pointer-events-none text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-950/80 border border-emerald-500/50 text-emerald-300 whitespace-nowrap" style={{ display: 'none' }}>
@@ -4708,6 +6115,12 @@ export default function App() {
             </div>
             <div ref={labelRefs.res} className="absolute left-0 top-0 pointer-events-none text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-950/80 border border-sky-500/50 text-sky-300 whitespace-nowrap" style={{ display: 'none' }}>
               RESULTANT {aero.hasModel ? (aero.resultantForceN / 1000).toFixed(2) : '—'} kN
+            </div>
+            <div ref={labelRefs.cg} className="absolute left-0 top-0 pointer-events-none text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-900/85 border border-zinc-300/60 text-white whitespace-nowrap" style={{ display: 'none' }}>
+              CG {massBalance ? `${massBalance.cgPct.toFixed(1)}% MAC · ${massBalance.M.toFixed(2)} kg` : ''}
+            </div>
+            <div ref={labelRefs.np} className="absolute left-0 top-0 pointer-events-none text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-950/85 border border-sky-400/60 text-sky-300 whitespace-nowrap" style={{ display: 'none' }}>
+              NP {massBalance ? `${massBalance.npPct.toFixed(1)}% MAC · SM ${massBalance.SM.toFixed(1)}%` : ''}
             </div>
             <div ref={labelRefs.wind} className="absolute left-0 top-0 pointer-events-none text-[10px] font-mono text-zinc-300 whitespace-nowrap" style={{ display: 'none' }}>
               V∞ {aero.velocity.toFixed(0)} m/s →
@@ -4734,6 +6147,25 @@ export default function App() {
                   <button key={p} onClick={() => fitCamera(p)} className="px-1.5 py-1 rounded text-[11px] font-mono text-zinc-300 hover:text-sky-300 cursor-pointer capitalize">{p}</button>
                 ))}
               </div>
+              {webglError && (
+                <div className="basis-full flex justify-center">
+                  <div className="max-w-xl px-3 py-2 rounded-lg bg-[#16191d]/90 border border-amber-500/40 text-[11px] text-amber-100 flex items-start gap-2 pointer-events-auto">
+                    <AlertCircle className="w-4 h-4 shrink-0 text-amber-300 mt-px" />
+                    <div>
+                      <span className="font-semibold">Interactive 3D is unavailable here. </span>
+                      <span className="text-amber-200/80">{webglError} Showing a 2D projection of the model instead (Iso / Side / Front / Top). All numbers, charts, the audit and the reports still work. </span>
+                      <button onClick={() => window.location.reload()} className="text-sky-300 hover:text-sky-200 underline cursor-pointer">Retry 3D</button>
+                    </div>
+                  </div>
+                </div>
+              )}
+              {model && aero.fidelity.rough && !loading && (
+                <div className="basis-full flex justify-center">
+                  <div className="px-3 py-1 rounded-full bg-[#16191d]/90 border border-amber-500/50 text-[10px] font-mono text-amber-200 pointer-events-auto" title={aero.fidelity.text}>
+                    M {mach.toFixed(2)} · {aero.fidelity.tag}: corrections applied, no shock modelling; verify in Fluent
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* empty / loading states */}
@@ -4743,7 +6175,21 @@ export default function App() {
                   <Upload className="w-10 h-10 mx-auto text-sky-400 mb-3" />
                   <div className="text-sm font-bold text-white">Drop your aircraft here</div>
                   <div className="text-xs text-zinc-400 mt-1.5 leading-relaxed">STL, OBJ or PLY. The full mesh is rendered, auto-oriented into the wind, and analysed for pressure, streamlines, lift and drag.</div>
+                  <div className="mt-4 pt-3 border-t border-[#2c323a] text-[11px] text-zinc-400">
+                    or load a sample:
+                    <div className="mt-2 flex justify-center gap-2">
+                      {SAMPLE_AIRFRAMES.map((sa) => (
+                        <span key={sa.id} role="button" tabIndex={0} onClick={(e) => { e.stopPropagation(); loadSample(sa.id); }} onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); loadSample(sa.id); } }} className="px-2.5 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-sky-300 font-semibold cursor-pointer">{sa.label}</span>
+                      ))}
+                    </div>
+                  </div>
                 </button>
+              </div>
+            )}
+            {placingId && (
+              <div className="absolute top-14 left-1/2 -translate-x-1/2 z-20 px-3 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/50 text-[11px] text-amber-200 flex items-center gap-2">
+                <Crosshair className="w-3.5 h-3.5" /> Click on the airframe to place "{payload.find((p) => p.id === placingId)?.name}" · Esc to cancel
+                <button onClick={() => setPlacingId(null)} className="ml-1 text-amber-300 hover:text-white cursor-pointer"><X className="w-3.5 h-3.5" /></button>
               </div>
             )}
             {loading && (
@@ -4814,10 +6260,17 @@ export default function App() {
 
         {/* RIGHT PANEL */}
         <section className="lg:col-span-3 bg-[#1c2026] border border-[#2c323a] rounded-xl flex flex-col overflow-hidden max-h-[calc(100vh-76px)] min-h-[500px]">
-          <div className="grid grid-cols-3 border-b border-[#2c323a] bg-[#16191d]/60 p-1 gap-1">
-            {[{ id: 'charts', icon: Activity, label: 'Loads & Polars' }, { id: 'mcp', icon: Sparkles, label: 'MCP Agent' }, { id: 'code', icon: FileCode, label: 'Run CFD' }].map((tb) => (
-              <button key={tb.id} onClick={() => setRightTab(tb.id)} className={`flex items-center justify-center gap-1.5 py-2 rounded-lg text-[11px] font-semibold cursor-pointer ${rightTab === tb.id ? 'bg-sky-500/15 text-sky-300 border border-sky-500/40' : 'text-zinc-400 hover:text-zinc-200'}`}>
+          <div className="grid grid-cols-5 border-b border-[#2c323a] bg-[#16191d]/60 p-1 gap-1">
+            {[
+              { id: 'charts', icon: Activity, label: 'Loads' },
+              { id: 'mcp', icon: Sparkles, label: 'Agent' },
+              { id: 'payload', icon: Scale, label: 'Payload' },
+              { id: 'validate', icon: ClipboardCheck, label: 'Validate', badge: refCases.length || null },
+              { id: 'code', icon: FileCode, label: 'Run CFD' }
+            ].map((tb) => (
+              <button key={tb.id} onClick={() => setRightTab(tb.id)} className={`relative flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-lg text-[10px] font-semibold cursor-pointer border ${rightTab === tb.id ? 'bg-sky-500/15 text-sky-300 border-sky-500/40' : 'text-zinc-400 hover:text-zinc-200 border-transparent'}`}>
                 <tb.icon className="w-3.5 h-3.5" /> {tb.label}
+                {tb.badge && <span className="absolute top-0.5 right-1 text-[9px] font-mono px-1 rounded-full bg-sky-500 text-zinc-950">{tb.badge}</span>}
               </button>
             ))}
           </div>
@@ -4956,7 +6409,7 @@ export default function App() {
               <div className="space-y-1.5">
                 <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-400">Quick prompts</div>
                 <div className="flex flex-wrap gap-1.5">
-                  {['Cruise at Mach 0.78, 11 km, AoA 2.5 deg', 'Takeoff at Mach 0.2, sea level, AoA 8 deg', 'Crosswind check: sideslip 6, Mach 0.3', 'Run an envelope audit'].map((s) => (
+                  {['Cruise at Mach 0.78, 11 km, AoA 2.5 deg', 'Takeoff at Mach 0.2, sea level, AoA 8 deg', 'Crosswind check: sideslip 6, Mach 0.3', 'Run an envelope audit', 'Validate against my Fluent results', 'Add a camera payload'].map((s) => (
                     <button key={s} onClick={() => handleSendPrompt(s)} className="text-[11px] bg-[#23282f] hover:bg-[#2b3139] text-sky-300 border border-[#2c323a] hover:border-sky-500/40 rounded-full px-2.5 py-1 cursor-pointer truncate max-w-full">"{s}"</button>
                   ))}
                 </div>
@@ -5045,6 +6498,309 @@ export default function App() {
             </div>
           )}
 
+          {rightTab === 'payload' && (
+            <div className="flex-1 overflow-y-auto p-3 space-y-3">
+              <div className="rounded-xl border border-sky-500/30 bg-sky-500/5 p-3">
+                <div className="text-xs font-bold text-sky-300 flex items-center gap-1.5"><Scale className="w-3.5 h-3.5" /> Payload & CG simulator</div>
+                <div className="text-[10px] text-zinc-400 mt-0.5 leading-snug">Place cameras, turrets or batteries on the airframe and see the CG, static margin, payload drag and trim update live. Markers show in the 3D view: white = CG, blue ring = neutral point.</div>
+              </div>
+              {!massBalance ? (
+                <div className="text-xs text-zinc-400 p-3 border border-dashed border-[#3a414a] rounded-lg">Upload a model (or load a sample) to use the payload simulator.</div>
+              ) : (<>
+                <div className="bg-[#16191d]/70 border border-[#2c323a] rounded-xl p-3 space-y-2">
+                  <div className="text-[11px] font-bold text-zinc-200">Airframe without payload</div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="text-[10px] text-zinc-400">Mass (kg)
+                      <input value={massCfg.emptyMassKg} onChange={(e) => setMassCfg({ ...massCfg, emptyMassKg: e.target.value })} placeholder={defaultMassKg.toFixed(2)} className="mt-1 w-full bg-[#23282f] border border-[#2c323a] rounded px-2 py-1 text-[11px] font-mono text-white placeholder-zinc-500" />
+                    </label>
+                    <label className="text-[10px] text-zinc-400">CG (mm behind nose)
+                      <input value={massCfg.emptyCgMm} onChange={(e) => setMassCfg({ ...massCfg, emptyCgMm: e.target.value })} placeholder={defaultCgMm.toFixed(0)} className="mt-1 w-full bg-[#23282f] border border-[#2c323a] rounded px-2 py-1 text-[11px] font-mono text-white placeholder-zinc-500" />
+                    </label>
+                  </div>
+                  <div className="text-[10px] text-zinc-500 leading-snug">
+                    {massCfg.emptyMassKg === '' && <>Blank mass = the weight the current lift supports ({defaultMassKg.toFixed(2)} kg). </>}
+                    {massCfg.emptyCgMm === '' && <>Blank CG = the audit CG ({parseFloat(auditCg) || 15}% MAC). </>}
+                    MAC {macMm.toFixed(0)} mm, its leading edge {xLEmacMm.toFixed(0)} mm behind the nose; airframe length {lengthMm.toFixed(0)} mm.
+                  </div>
+                </div>
+
+                <div className="bg-[#16191d]/70 border border-[#2c323a] rounded-xl p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-zinc-200">Payload items</span>
+                    <span className="text-[10px] font-mono text-zinc-500">x = mm behind nose · CdA = drag area</span>
+                  </div>
+                  {payload.length === 0 && <div className="text-[10px] text-zinc-500">No payload yet. Add one below, then click its crosshair and click on the airframe to place it.</div>}
+                  {payload.map((p) => (
+                    <div key={p.id} className={`rounded-lg border p-2 space-y-1.5 ${placingId === p.id ? 'border-amber-500/60 bg-amber-500/5' : 'border-[#2c323a] bg-[#1c2026]'}`}>
+                      <div className="flex items-center gap-1.5">
+                        <input type="checkbox" checked={p.on} onChange={(e) => updatePayload(p.id, { on: e.target.checked })} className="accent-sky-400 cursor-pointer" />
+                        <input value={p.name} onChange={(e) => updatePayload(p.id, { name: e.target.value })} className="flex-1 min-w-0 bg-transparent border-b border-[#2c323a] text-[11px] text-zinc-100 px-1 py-0.5 outline-none focus:border-sky-400" />
+                        <button onClick={() => setPlacingId(placingId === p.id ? null : p.id)} title="Place on the airframe (click the model)" className={`p-1 rounded border cursor-pointer ${placingId === p.id ? 'bg-amber-500/20 border-amber-500/50 text-amber-300' : 'bg-[#23282f] border-[#3a414a] text-sky-300 hover:text-sky-200'}`}><Crosshair className="w-3.5 h-3.5" /></button>
+                        <button onClick={() => { setPayload((prev) => prev.filter((q) => q.id !== p.id)); if (placingId === p.id) setPlacingId(null); }} title="Remove" className="p-1 rounded bg-[#23282f] border border-[#3a414a] text-zinc-400 hover:text-rose-300 cursor-pointer"><Trash2 className="w-3.5 h-3.5" /></button>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {[['massKg', 'kg'], ['xMm', 'x mm'], ['cdaCm2', 'CdA cm²']].map(([k, lbl]) => (
+                          <label key={k} className="text-[9px] text-zinc-500">{lbl}
+                            <input value={p[k]} onChange={(e) => updatePayload(p.id, { [k]: e.target.value, ...(k === 'xMm' ? { pos: null } : {}) })} className="mt-0.5 w-full bg-[#23282f] border border-[#2c323a] rounded px-1.5 py-1 text-[11px] font-mono text-white" />
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                  <div className="flex gap-1.5">
+                    <select value={presetPick} onChange={(e) => setPresetPick(parseInt(e.target.value, 10))} className="flex-1 bg-[#23282f] border border-[#2c323a] rounded px-2 py-1.5 text-[11px] text-white">
+                      {PAYLOAD_PRESETS.map((pr, i) => <option key={pr.name} value={i}>{pr.name} · {pr.massKg} kg · {pr.cdaCm2} cm²</option>)}
+                    </select>
+                    <button onClick={() => { const id = addPayloadItem(PAYLOAD_PRESETS[presetPick]); setPlacingId(id); }} className="px-2.5 py-1.5 rounded bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-sky-300 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"><Plus className="w-3.5 h-3.5" /> Add & place</button>
+                  </div>
+                  <div className="text-[9px] text-zinc-500">Preset masses and drag areas are typical values; replace them with your hardware's.</div>
+                </div>
+
+                {(() => {
+                  const mb = massBalance;
+                  const smCls = mb.SM < 0 ? 'text-rose-400' : mb.SM < 5 || mb.SM > 30 ? 'text-amber-300' : 'text-emerald-400';
+                  const lo = Math.min(-10, Math.floor(mb.cgPct / 10) * 10, Math.floor(mb.cg0Pct / 10) * 10), hi = Math.max(70, Math.ceil(mb.npPct / 10) * 10 + 10);
+                  const at = (v) => `${Math.max(0, Math.min(100, ((v - lo) / (hi - lo)) * 100))}%`;
+                  const tr = mb.trim;
+                  const dir = tr && Number.isFinite(tr.deltaDeg) ? (tr.deltaDeg < 0 ? 'up (trailing edge up)' : 'down (trailing edge down)') : '';
+                  return (
+                    <div className="bg-[#16191d]/70 border border-[#2c323a] rounded-xl p-3 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold text-zinc-200">Balance at M {mach.toFixed(2)} · {aero.velocity.toFixed(1)} m/s · {altitude.toLocaleString()} m</span>
+                      </div>
+                      <div>
+                        <div className="relative h-7 rounded bg-[#23282f] border border-[#2c323a] overflow-hidden">
+                          <div className="absolute top-0 bottom-0 bg-emerald-500/15 border-x border-emerald-500/30" style={{ left: at(mb.npPct - 30), width: `calc(${at(mb.npPct - 5)} - ${at(mb.npPct - 30)})` }} />
+                          <div className="absolute top-0 bottom-0 bg-zinc-500/20" style={{ left: at(0), width: `calc(${at(100)} - ${at(0)})` }} />
+                          <div className="absolute top-0 bottom-0 w-px bg-zinc-500" style={{ left: at(mb.cg0Pct) }} title="CG without payload" />
+                          <div className="absolute top-0 bottom-0 w-0.5 bg-white" style={{ left: at(mb.cgPct) }} />
+                          <div className="absolute top-0 bottom-0 w-0.5 bg-sky-400" style={{ left: at(mb.npPct) }} />
+                        </div>
+                        <div className="flex justify-between text-[9px] font-mono text-zinc-500 mt-0.5"><span>{lo}% MAC</span><span className="text-zinc-400">gray = MAC 0–100% · green = 5–30% margin band</span><span>{hi}%</span></div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {[
+                          ['Total mass', `${mb.M.toFixed(2)} kg`, `payload ${(mb.M - mb.m0).toFixed(2)} kg`],
+                          ['CG', `${mb.cgPct.toFixed(1)}% MAC`, `${mb.xcgMm.toFixed(0)} mm · ${mb.cgPct - mb.cg0Pct >= 0 ? '+' : ''}${(mb.cgPct - mb.cg0Pct).toFixed(1)}% from payload`],
+                          ['Static margin', `${mb.SM.toFixed(1)}% MAC`, `NP ${mb.npPct.toFixed(1)}% MAC (${mb.xNpMm.toFixed(0)} mm) · was ${mb.SM0.toFixed(1)}%`, smCls],
+                          ['Payload drag', `+${mb.dCDcounts.toFixed(1)} counts`, `ΔCD ${mb.dCD.toFixed(5)} on S_ref ${aero.Sref.toFixed(3)} m²`],
+                          ['Level flight', tr ? `α ${tr.aoa.toFixed(1)}° · CL ${mb.CLreq.toFixed(3)}` : `CL ${mb.CLreq.toFixed(2)} needed`, `stall ${mb.Vstall.toFixed(1)} m/s (was ${mb.Vstall0.toFixed(1)})`, tr ? '' : 'text-rose-400'],
+                          ['L/D at this weight', mb.LD ? mb.LD.toFixed(1) : '—', mb.LD && mb.LD0 ? `${mb.LDclean.toFixed(1)} without payload drag · ${mb.LD0.toFixed(1)} empty` : ''],
+                          ['ΔCm to trim', tr ? `${tr.CMcg >= 0 ? '+' : ''}${tr.CMcg.toFixed(4)}` : '—', tr ? (tr.CMcg >= 0 ? 'nose-up moment to cancel' : 'nose-down moment to cancel') : ''],
+                          [mb.flap.control === 'elevator' ? 'Elevator to trim' : 'Elevons to trim', tr && Number.isFinite(tr.deltaDeg) ? `${Math.abs(tr.deltaDeg).toFixed(1)}° ${tr.deltaDeg < 0 ? 'up' : 'down'}` : '—', tr ? `${dir}; Cmδ ${tr.Cmd.toFixed(4)}/deg` : '', tr && Math.abs(tr.deltaDeg) > 15 ? 'text-amber-300' : '']
+                        ].map(([k, v, sub, cls]) => (
+                          <div key={k} className="bg-[#1c2026] border border-[#2c323a] rounded-lg p-2">
+                            <div className="text-[10px] text-zinc-400">{k}</div>
+                            <div className={`text-[13px] font-mono font-bold ${cls || 'text-sky-300'}`}>{v}</div>
+                            <div className="text-[9px] text-zinc-500 leading-snug">{sub}</div>
+                          </div>
+                        ))}
+                      </div>
+                      {mb.warnings.map((w, i) => (
+                        <div key={i} className={`text-[10px] rounded p-1.5 flex gap-1.5 border ${w.level === 'bad' ? 'bg-rose-500/10 border-rose-500/40 text-rose-200' : 'bg-amber-500/10 border-amber-500/40 text-amber-200'}`}>
+                          <AlertCircle className="w-3.5 h-3.5 shrink-0" /> {w.text}
+                        </div>
+                      ))}
+                      <div className="grid grid-cols-3 gap-1.5 pt-1 border-t border-[#2c323a]">
+                        <label className="text-[9px] text-zinc-500">Control surface
+                          <select value={massCfg.control} onChange={(e) => setMassCfg({ ...massCfg, control: e.target.value })} className="mt-0.5 w-full bg-[#23282f] border border-[#2c323a] rounded px-1 py-1 text-[10px] text-white">
+                            <option value="auto">Auto ({controlType === 'elevator' ? 'elevator' : 'elevons'})</option>
+                            <option value="elevon">Elevons (tailless)</option>
+                            <option value="elevator">Elevator (tail)</option>
+                          </select>
+                        </label>
+                        <label className="text-[9px] text-zinc-500">Chord % of {controlType === 'elevator' ? 'tail' : 'wing'}
+                          <input value={massCfg.flapChordPct} onChange={(e) => setMassCfg({ ...massCfg, flapChordPct: e.target.value })} placeholder={controlType === 'elevator' ? '35' : '20'} className="mt-0.5 w-full bg-[#23282f] border border-[#2c323a] rounded px-1.5 py-1 text-[11px] font-mono text-white placeholder-zinc-500" />
+                        </label>
+                        {controlType === 'elevator' ? (
+                          <label className="text-[9px] text-zinc-500">Tail volume V_H
+                            <input value={massCfg.tailVolume} onChange={(e) => setMassCfg({ ...massCfg, tailVolume: e.target.value })} className="mt-0.5 w-full bg-[#23282f] border border-[#2c323a] rounded px-1.5 py-1 text-[11px] font-mono text-white" />
+                          </label>
+                        ) : (
+                          <label className="text-[9px] text-zinc-500">Span % with elevons
+                            <input value={massCfg.flapSpanPct} onChange={(e) => setMassCfg({ ...massCfg, flapSpanPct: e.target.value })} className="mt-0.5 w-full bg-[#23282f] border border-[#2c323a] rounded px-1.5 py-1 text-[11px] font-mono text-white" />
+                          </label>
+                        )}
+                      </div>
+                      <button onClick={useCgInAudit} disabled={auditState.running} className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-sky-400 hover:bg-sky-300 text-zinc-950 font-bold text-xs cursor-pointer disabled:opacity-50">
+                        <Gauge className="w-3.5 h-3.5" /> Run the Envelope Audit at this CG ({mb.cgPct.toFixed(1)}% MAC)
+                      </button>
+                      <div className="text-[9px] text-zinc-500 leading-snug">Longitudinal balance only (CG along the length). Trim deflection uses thin-airfoil flap theory: {controlType === 'elevator' ? 'Cmδ = −a_t·τ·η·V_H for a tail elevator' : 'elevons on the MAC strip; outboard elevons on a swept wing have more arm, so the real deflection is usually smaller'}. Payload drag = Σ CdA / S_ref. Weight changes the lift needed, so α and drag follow the current speed.</div>
+                    </div>
+                  );
+                })()}
+              </>)}
+            </div>
+          )}
+
+          {rightTab === 'validate' && (
+            <div className="flex-1 overflow-y-auto p-3 space-y-3">
+              <div className="rounded-xl border border-sky-500/30 bg-sky-500/5 p-3 space-y-2">
+                <div className="text-xs font-bold text-sky-300 flex items-center gap-1.5"><ClipboardCheck className="w-3.5 h-3.5" /> Validate against RANS, wind tunnel or flight test</div>
+                <div className="text-[10px] text-zinc-400 leading-snug">Each reference point is re-run through this app's estimate at its own Mach, α, altitude and reference area, then compared. Export the comparison as JSON, CSV or a PDF report.</div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button onClick={() => refFileRef.current?.click()} disabled={!an} className="flex items-center justify-center gap-1 py-1.5 rounded-lg bg-sky-400 hover:bg-sky-300 text-zinc-950 font-bold text-[11px] cursor-pointer disabled:opacity-40"><Upload className="w-3.5 h-3.5" /> Import file</button>
+                  <button onClick={() => { setPasteOpen(!pasteOpen); setManualOpen(false); }} disabled={!an} className={`py-1.5 rounded-lg text-[11px] font-semibold border cursor-pointer disabled:opacity-40 ${pasteOpen ? 'bg-sky-500/20 border-sky-400 text-sky-200' : 'bg-[#23282f] border-[#3a414a] text-sky-300 hover:bg-[#2b3139]'}`}>Paste result</button>
+                  <button onClick={() => { setManualOpen(!manualOpen); setPasteOpen(false); }} disabled={!an} className={`py-1.5 rounded-lg text-[11px] font-semibold border cursor-pointer disabled:opacity-40 ${manualOpen ? 'bg-sky-500/20 border-sky-400 text-sky-200' : 'bg-[#23282f] border-[#3a414a] text-sky-300 hover:bg-[#2b3139]'}`}>Add point</button>
+                </div>
+                <input ref={refFileRef} type="file" multiple accept=".json,.csv,.tsv,.txt" className="hidden" onChange={(e) => { importRefFiles(e.target.files); e.target.value = ''; }} />
+                {!an && <div className="text-[10px] text-zinc-500">Upload the same model the reference data was produced for.</div>}
+              </div>
+
+              {pasteOpen && (
+                <div className="bg-[#16191d]/70 border border-[#2c323a] rounded-xl p-3 space-y-2">
+                  <div className="text-[10px] text-zinc-400">Paste the dictionary the script printed in the terminal ({'{'}'status': 'CONVERGED', 'CL': …{'}'}), a results JSON, or CSV rows with a header.</div>
+                  <textarea value={pasteText} onChange={(e) => setPasteText(e.target.value)} rows={5} placeholder="{'status': 'CONVERGED', ... 'CL': 0.29, 'CD': 0.021, ...}" className="w-full bg-[#141619] border border-[#2c323a] rounded-lg p-2 text-[10px] font-mono text-zinc-200 placeholder-zinc-600 outline-none focus:border-sky-400" />
+                  <button onClick={importPasted} disabled={!pasteText.trim()} className="w-full py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-zinc-950 font-bold text-[11px] cursor-pointer disabled:opacity-40">Import</button>
+                </div>
+              )}
+
+              {manualOpen && (
+                <div className="bg-[#16191d]/70 border border-[#2c323a] rounded-xl p-3 space-y-2">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <label className="text-[9px] text-zinc-500">Source
+                      <select value={manual.source} onChange={(e) => setManual({ ...manual, source: e.target.value })} className="mt-0.5 w-full bg-[#23282f] border border-[#2c323a] rounded px-1.5 py-1 text-[11px] text-white">
+                        {REF_SOURCES.map((s) => <option key={s} value={s}>{s}</option>)}
+                      </select>
+                    </label>
+                    <label className="text-[9px] text-zinc-500">Label
+                      <input value={manual.label} onChange={(e) => setManual({ ...manual, label: e.target.value })} placeholder="run 12" className="mt-0.5 w-full bg-[#23282f] border border-[#2c323a] rounded px-1.5 py-1 text-[11px] text-white placeholder-zinc-600" />
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {[['mach', 'Mach'], ['airspeed', 'or V m/s'], ['aoa', 'α °'], ['alt', 'Alt m'], ['CL', 'CL'], ['CD', 'CD'], ['CM', 'CM (¼ MAC)']].map(([k, lbl]) => (
+                      <label key={k} className="text-[9px] text-zinc-500">{lbl}
+                        <input value={manual[k]} onChange={(e) => setManual({ ...manual, [k]: e.target.value })} placeholder={k === 'alt' ? String(altitude) : k === 'mach' ? mach.toFixed(2) : ''} className="mt-0.5 w-full bg-[#23282f] border border-[#2c323a] rounded px-1.5 py-1 text-[11px] font-mono text-white placeholder-zinc-600" />
+                      </label>
+                    ))}
+                    <button onClick={addManualCase} className="self-end py-1 rounded bg-sky-500 hover:bg-sky-400 text-zinc-950 font-bold text-[11px] cursor-pointer flex items-center justify-center gap-1"><Plus className="w-3.5 h-3.5" /> Add</button>
+                  </div>
+                </div>
+              )}
+
+              {valMsg && (
+                <div className={`text-[10px] rounded-lg p-2 flex gap-1.5 border ${valMsg.kind === 'ok' ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-200' : valMsg.kind === 'warn' ? 'bg-amber-500/10 border-amber-500/40 text-amber-200' : 'bg-rose-500/10 border-rose-500/40 text-rose-200'}`}>
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" /> <span>{valMsg.text}</span>
+                  <button onClick={() => setValMsg(null)} className="ml-auto shrink-0 cursor-pointer opacity-70 hover:opacity-100"><X className="w-3 h-3" /></button>
+                </div>
+              )}
+
+              {!validation && an && (
+                <div className="bg-[#16191d]/70 border border-dashed border-[#3a414a] rounded-xl p-3 text-[10px] text-zinc-400 space-y-1.5 leading-snug">
+                  <div className="text-[11px] font-semibold text-zinc-200">Three ways to add reference data</div>
+                  <div><span className="text-sky-300 font-semibold">Fluent:</span> the Run CFD script writes <span className="font-mono text-sky-300">{cadFileName.replace(/\.[^.]+$/, '')}_AeroFlow_Results.json</span> next to your STL. Import it (several at once for an α sweep). Older runs: paste the printed dictionary.</div>
+                  <div><span className="text-sky-300 font-semibold">Wind tunnel / flight test:</span> a CSV with columns source, label, mach or airspeed_ms, alpha_deg, altitude_m, CL, CD, CM. <button onClick={() => downloadBlob(new Blob([REF_CSV_TEMPLATE], { type: 'text/csv' }), 'AeroFlow_reference_template.csv')} className="text-sky-300 underline cursor-pointer">Download a template</button>.</div>
+                  <div><span className="text-sky-300 font-semibold">Single point:</span> Add point.</div>
+                  <div className="text-zinc-500">Tip: three or more α at one Mach also compares the lift-curve slope and pitch stability, which is a fairer test than one point.</div>
+                </div>
+              )}
+
+              {validation && (() => {
+                const v = validation, S = v.summary, R = v.runtime;
+                const gcls = { good: 'text-emerald-400', fair: 'text-amber-300', poor: 'text-rose-400' };
+                const gradeMae = (st, band) => (st ? gcls[st.mae <= band.good ? 'good' : st.mae <= band.fair ? 'fair' : 'poor'] : 'text-zinc-400');
+                const srcColor = { 'Fluent RANS': '#f87171', 'Other CFD': '#a78bfa', 'Wind tunnel': '#34d399', 'Flight test': '#fbbf24' };
+                const sources = [...new Set(v.rows.map((r) => r.c.source))];
+                const curve = v.curves[0];
+                const pc = (x) => (x === null ? '—' : `${x >= 0 ? '+' : ''}${x.toFixed(1)}%`);
+                return (<>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {[
+                      ['CL error', S.pCL ? `${S.pCL.mae.toFixed(1)}%` : '—', S.pCL ? `mean |Δ| · bias ${pc(S.pCL.bias)}` : '', gradeMae(S.pCL, AGREEMENT_BANDS.CL)],
+                      ['CD error', S.pCD ? `${S.pCD.mae.toFixed(1)}%` : '—', S.dCD ? `bias ${(S.dCD.bias * 1e4 >= 0 ? '+' : '')}${(S.dCD.bias * 1e4).toFixed(0)} counts` : '', gradeMae(S.pCD, AGREEMENT_BANDS.CD)],
+                      ['L/D error', S.pLD ? `${S.pLD.mae.toFixed(1)}%` : '—', S.pLD ? `bias ${pc(S.pLD.bias)}` : '', gradeMae(S.pLD, AGREEMENT_BANDS.LD)],
+                      ['Runtime', R.perConditionMs !== null ? `${R.perConditionMs.toFixed(R.perConditionMs < 1 ? 2 : 0)} ms` : '—', R.speedupIncludingSetup ? `${Math.round(R.speedupIncludingSetup).toLocaleString()}× faster than the reference, incl. ${R.geometrySetupMs} ms setup` : `+ ${R.geometrySetupMs} ms one-time setup; no reference wall time`, 'text-sky-300']
+                    ].map(([k, val, sub, cls]) => (
+                      <div key={k} className="bg-[#16191d]/70 border border-[#2c323a] rounded-lg p-2">
+                        <div className="text-[10px] text-zinc-400">{k}</div>
+                        <div className={`text-base font-mono font-bold ${cls}`}>{val}</div>
+                        <div className="text-[9px] text-zinc-500 leading-snug">{sub}</div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {curve && (
+                    <div className="bg-[#16191d]/70 border border-[#2c323a] rounded-xl p-3">
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-xs font-bold text-zinc-200">CL vs α: estimate vs reference</span>
+                        <span className="text-[10px] font-mono text-zinc-500">line = estimate at M {curve.mach.toFixed(2)}</span>
+                      </div>
+                      <div className="h-44 w-full">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <ComposedChart data={curve.polar} margin={{ left: -18, right: 6, top: 4 }}>
+                            <CartesianGrid strokeDasharray="3 3" stroke="#2c323a" />
+                            <XAxis dataKey="aoa" type="number" domain={['dataMin', 'dataMax']} stroke="#71717a" fontSize={10} />
+                            <YAxis stroke="#71717a" fontSize={10} />
+                            <Tooltip contentStyle={tooltipStyle} />
+                            <Legend wrapperStyle={{ fontSize: 10 }} />
+                            <Line dataKey="CL" name="Estimate" stroke="#38bdf8" dot={false} strokeWidth={2} isAnimationActive={false} />
+                            {sources.map((src) => (
+                              <Scatter key={src} name={src} data={v.rows.filter((r) => r.c.source === src && r.c.CL !== null).map((r) => ({ aoa: r.c.aoa, CL: r.c.CL }))} dataKey="CL" fill={srcColor[src] || '#e4e4e7'} isAnimationActive={false} />
+                            ))}
+                          </ComposedChart>
+                        </ResponsiveContainer>
+                      </div>
+                    </div>
+                  )}
+
+                  {v.slopes.length > 0 && (
+                    <div className="bg-[#16191d]/70 border border-[#2c323a] rounded-xl p-3 space-y-1">
+                      <div className="text-xs font-bold text-zinc-200">Slopes & stability</div>
+                      {v.slopes.map((sl, i) => (
+                        <div key={i} className="text-[10px] font-mono text-zinc-300">
+                          {sl.source} · M {sl.mach.toFixed(2)} · {sl.n} pts: CLα {sl.CLa.ref.toFixed(4)} ref / {sl.CLa.est.toFixed(4)} est per deg
+                          <span className={gcls[gradeOf(sl.CLa.pct, AGREEMENT_BANDS.CL)]}> ({pc(sl.CLa.pct)})</span>
+                          {sl.CMa && <> · CMα {sl.CMa.ref.toFixed(4)} / {sl.CMa.est.toFixed(4)}</>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="bg-[#16191d]/70 border border-[#2c323a] rounded-xl overflow-hidden">
+                    <div className="grid grid-cols-[1fr_auto_auto_auto] gap-x-2 px-2 py-1.5 text-[9px] font-mono uppercase text-zinc-500 border-b border-[#2c323a]">
+                      <span>Case</span><span className="text-right">CL ref → est</span><span className="text-right">CD ref → est</span><span />
+                    </div>
+                    {v.rows.map((r) => (
+                      <div key={r.c.id} className="grid grid-cols-[1fr_auto_auto_auto] gap-x-2 items-center px-2 py-1.5 border-b border-[#2c323a] last:border-0">
+                        <div className="min-w-0">
+                          <div className="text-[10px] text-zinc-200 truncate flex items-center gap-1">
+                            <span className="w-2 h-2 rounded-full shrink-0" style={{ background: srcColor[r.c.source] || '#e4e4e7' }} />
+                            {r.c.source}{r.c.label ? ` · ${r.c.label}` : ''}{r.flags.length ? <span className="text-amber-300" title={r.flags.join('\n')}> *</span> : null}
+                          </div>
+                          <div className="text-[9px] font-mono text-zinc-500">M {r.c.mach.toFixed(3)} · α {r.c.aoa.toFixed(1)}° · {Math.round(r.c.alt)} m</div>
+                        </div>
+                        <div className="text-right text-[10px] font-mono">
+                          <div className="text-zinc-300">{r.c.CL === null ? '—' : r.c.CL.toFixed(3)} → {r.vlm.CL.toFixed(3)}</div>
+                          <div className={r.grade.CL ? gcls[r.grade.CL] : 'text-zinc-500'}>{pc(r.pCL)}</div>
+                        </div>
+                        <div className="text-right text-[10px] font-mono">
+                          <div className="text-zinc-300">{r.c.CD === null ? '—' : r.c.CD.toFixed(4)} → {r.vlm.CD.toFixed(4)}</div>
+                          <div className={r.grade.CD ? gcls[r.grade.CD] : 'text-zinc-500'}>{pc(r.pCD)}</div>
+                        </div>
+                        <button onClick={() => setRefCases((prev) => prev.filter((c) => c.id !== r.c.id))} title="Remove" className="p-1 text-zinc-500 hover:text-rose-300 cursor-pointer"><Trash2 className="w-3 h-3" /></button>
+                      </div>
+                    ))}
+                  </div>
+                  {v.rows.some((r) => r.flags.length) && (
+                    <div className="text-[10px] text-amber-200/90 space-y-0.5">
+                      {v.rows.map((r, i) => r.flags.map((fl, k) => <div key={`${i}-${k}`}>* Case {i + 1}: {fl}</div>))}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <button onClick={() => exportValidation('pdf')} disabled={valPdfBusy} className="flex items-center justify-center gap-1 py-2 rounded-lg bg-sky-400 hover:bg-sky-300 text-zinc-950 font-bold text-[11px] cursor-pointer disabled:opacity-50"><FileText className="w-3.5 h-3.5" /> {valPdfBusy ? 'Building…' : 'PDF report'}</button>
+                    <button onClick={() => exportValidation('csv')} className="flex items-center justify-center gap-1 py-2 rounded-lg bg-[#2b3139] hover:bg-[#353c45] border border-[#3a414a] text-zinc-200 text-[11px] font-mono cursor-pointer"><Download className="w-3.5 h-3.5" /> CSV</button>
+                    <button onClick={() => exportValidation('json')} className="flex items-center justify-center gap-1 py-2 rounded-lg bg-[#2b3139] hover:bg-[#353c45] border border-[#3a414a] text-zinc-200 text-[11px] font-mono cursor-pointer"><Download className="w-3.5 h-3.5" /> JSON</button>
+                  </div>
+                  <div className="flex items-center justify-between text-[9px] text-zinc-500">
+                    <span>Bands: CL ±{AGREEMENT_BANDS.CL.good}/{AGREEMENT_BANDS.CL.fair}%, CD & L/D ±{AGREEMENT_BANDS.CD.good}/{AGREEMENT_BANDS.CD.fair}% (good/fair). Fluent CM compared about the bounding-box centre.</span>
+                    <button onClick={() => { setRefCases([]); setValMsg(null); }} className="shrink-0 ml-2 text-zinc-400 hover:text-rose-300 underline cursor-pointer">Clear all</button>
+                  </div>
+                </>);
+              })()}
+            </div>
+          )}
+
           {rightTab === 'code' && (
             <div className="flex-1 flex flex-col overflow-hidden p-3 gap-2.5">
               {/* RUN IT: step-by-step terminal instructions */}
@@ -5073,7 +6829,7 @@ export default function App() {
                   </button>
                 </div>
                 <div className="text-[10px] text-zinc-400 leading-relaxed">
-                  It wraps your mesh in a wind tunnel, meshes and solves in Fluent, iterates until CL and CD stop changing (up to 400 iterations), prints a result dictionary (CL, CD, L/D, lift and drag in N), and writes a full PDF report next to your STL: <span className="font-mono text-sky-300">{cadFileName.replace(/\.[^.]+$/, '')}_AeroFlow_Report.pdf</span> (setup, results vs. this app's estimate, geometry views, convergence, surface Cp/Cf). To use it as an MCP server instead, run <span className="font-mono text-zinc-300">python aero_mcp_server.py</span>.
+                  It wraps your mesh in a wind tunnel, meshes and solves in Fluent, iterates until CL and CD stop changing (up to 400 iterations), prints a result dictionary (CL, CD, L/D, lift and drag in N), and writes a full PDF report next to your STL: <span className="font-mono text-sky-300">{cadFileName.replace(/\.[^.]+$/, '')}_AeroFlow_Report.pdf</span> (setup, results vs. this app's estimate, geometry views, convergence, surface Cp/Cf), plus <span className="font-mono text-sky-300">{cadFileName.replace(/\.[^.]+$/, '')}_AeroFlow_Results.json</span>: import it in the <button onClick={() => setRightTab('validate')} className="text-sky-300 underline cursor-pointer">Validate</button> tab to benchmark the estimate against the RANS result. To use it as an MCP server instead, run <span className="font-mono text-zinc-300">python aero_mcp_server.py</span>.
                 </div>
                 <div className="text-[10px] text-zinc-300 bg-[#23282f]/70 border border-[#3a414a] rounded p-1.5 leading-relaxed">
                   {model
@@ -5146,6 +6902,56 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* PILOT / DESIGN-REVIEW REQUEST */}
+      {pilotOpen && PILOT_CONTACT_EMAIL && (() => {
+        const summary = model && pilot.includeModel ? [
+          '', '--- Model summary (from AeroFlow) ---',
+          `File: ${cadFileName} (${model.triangles.toLocaleString()} triangles)`,
+          an ? `Span ${(an.ref.b * metersPerUnit).toFixed(3)} m, MAC ${(an.ref.c * metersPerUnit).toFixed(3)} m, S_ref ${aero.Sref.toFixed(4)} m2` : '',
+          aero.hasModel ? `Condition: Mach ${mach.toFixed(2)}, alpha ${aoa.toFixed(1)} deg, ${altitude} m -> CL ${aero.CL.toFixed(3)}, CD ${aero.CD.toFixed(4)}, L/D ${aero.LD.toFixed(1)}` : '',
+          massBalance ? `Mass ${massBalance.M.toFixed(2)} kg, CG ${massBalance.cgPct.toFixed(1)}% MAC, static margin ${massBalance.SM.toFixed(1)}% MAC` : '',
+          validation ? `Validation: ${validation.rows.length} reference cases, CL error ${validation.summary.pCL ? validation.summary.pCL.mae.toFixed(1) + '%' : 'n/a'}, CD error ${validation.summary.pCD ? validation.summary.pCD.mae.toFixed(1) + '%' : 'n/a'}` : ''
+        ].filter((l, i) => i < 2 || l).join('\n') : '';
+        const body = [`Name: ${pilot.name}`, `Organization: ${pilot.org}`, `Email: ${pilot.email}`, `I am a: ${pilot.role}`, '', pilot.message, summary].join('\n');
+        const href = `mailto:${PILOT_CONTACT_EMAIL}?subject=${encodeURIComponent(`AeroFlow pilot / design review request${pilot.org ? ' - ' + pilot.org : ''}`)}&body=${encodeURIComponent(body)}`;
+        const field = 'mt-1 w-full bg-[#23282f] border border-[#2c323a] rounded px-2 py-1.5 text-xs text-white placeholder-zinc-500 outline-none focus:border-sky-400';
+        return (
+          <div className="fixed inset-0 z-50 bg-[#16191d]/80 backdrop-blur-md flex items-center justify-center p-4" onClick={() => setPilotOpen(false)}>
+            <div className="bg-[#1c2026] border border-[#3a414a] rounded-2xl max-w-md w-full p-5 space-y-3 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-bold text-white flex items-center gap-2"><Mail className="w-4 h-4 text-sky-400" /> Request a pilot or design review</h2>
+                  <p className="text-[11px] text-zinc-400 mt-1">Tell us about your airframe and mission. This opens your email app with the request filled in; nothing is sent until you press Send there.</p>
+                </div>
+                <button onClick={() => setPilotOpen(false)} className="p-1.5 rounded-lg bg-[#23282f] hover:bg-[#2b3139] text-zinc-400 hover:text-white border border-[#2c323a] cursor-pointer"><X className="w-4 h-4" /></button>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="text-[10px] text-zinc-400">Name<input value={pilot.name} onChange={(e) => setPilot({ ...pilot, name: e.target.value })} className={field} /></label>
+                <label className="text-[10px] text-zinc-400">Organization<input value={pilot.org} onChange={(e) => setPilot({ ...pilot, org: e.target.value })} className={field} /></label>
+                <label className="text-[10px] text-zinc-400">Email<input value={pilot.email} onChange={(e) => setPilot({ ...pilot, email: e.target.value })} className={field} /></label>
+                <label className="text-[10px] text-zinc-400">I am a
+                  <select value={pilot.role} onChange={(e) => setPilot({ ...pilot, role: e.target.value })} className={field}>
+                    {['UAV / drone builder', 'Wildfire / SAR team', 'Engineering team / manager', 'University / research', 'Investor / program manager', 'Other'].map((r) => <option key={r}>{r}</option>)}
+                  </select>
+                </label>
+              </div>
+              <label className="block text-[10px] text-zinc-400">What would you like to analyse or validate?
+                <textarea rows={4} value={pilot.message} onChange={(e) => setPilot({ ...pilot, message: e.target.value })} placeholder="Airframe, payload, mission profile, timeline…" className={field} />
+              </label>
+              {model && (
+                <label className="flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer">
+                  <input type="checkbox" checked={pilot.includeModel} onChange={(e) => setPilot({ ...pilot, includeModel: e.target.checked })} className="accent-sky-400" />
+                  Include a summary of the loaded model ({cadFileName}); the file itself is not attached
+                </label>
+              )}
+              <a href={href} onClick={() => setTimeout(() => setPilotOpen(false), 300)} className="w-full flex items-center justify-center gap-2 py-2.5 rounded-lg bg-sky-400 hover:bg-sky-300 text-zinc-950 font-bold text-xs cursor-pointer">
+                <Send className="w-3.5 h-3.5" /> Open email to {PILOT_CONTACT_EMAIL}
+              </a>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
